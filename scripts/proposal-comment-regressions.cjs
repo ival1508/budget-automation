@@ -271,6 +271,26 @@ module.exports = test => {
     assert.equal(f.modelCalls.length, 0);
     assert.deepEqual(plain(f.pending()), plain(f.rows));
   });
+  test('replying to the proposal during a pending rename edits merchant and category together', c => {
+    const f = fixture(c);
+    f.callback('pick_merch:active:1');
+    assert.ok(f.cache.has('awaiting_merchant:123'));
+    f.plan(plan([update(2, { where: 'Unity', category: 'Медицина' })]));
+    f.text('Rename to Unity and set category to medicine', { reply_to_message: { message_id: 42 } });
+    assert.equal(f.modelCalls.length, 1, 'Reply must be interpreted, not used as a raw merchant name');
+    assert.equal(f.cache.has('awaiting_merchant:123'), false);
+    const result = f.pending();
+    assert.equal(result[1].where, 'Unity');
+    assert.equal(result[1].category, 'Медицина');
+    assert.equal(result[1].bucket, 'Needs');
+    assert.deepEqual(plain(result[0]), plain(f.rows[0]));
+    // A plain (non-reply) message still answers the Rename Merchant prompt.
+    f.callback('pick_merch:active:1');
+    f.text('Guardian');
+    assert.equal(f.pending()[1].where, 'Guardian');
+    assert.equal(f.pending()[1].category, 'Медицина');
+    assert.equal(f.modelCalls.length, 1);
+  });
   for (const mode of ['expired', 'changed', 'processed']) {
     test('comment reply to ' + mode + ' proposal never reaches extraction or overwrites rows', c => {
       const f = fixture(c);

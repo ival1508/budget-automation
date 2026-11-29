@@ -140,8 +140,8 @@ function doPost(e) {
       // Handle Telegram Slash Commands, Merchant Rename, and Proposal Comment Edits first
       if (message.text) {
         const textTrimmed = message.text.trim();
-        // Explicit edit commands take precedence over a pending merchant rename.
-        if (/^\/(?:edit|cancel)(?:@\w+)?(?:\s|$)/i.test(textTrimmed) &&
+        // Explicit edit commands and replies to the current proposal take precedence over a pending merchant rename.
+        if ((/^\/(?:edit|cancel)(?:@\w+)?(?:\s|$)/i.test(textTrimmed) || isTelegramProposalReply(message)) &&
             handleTelegramProposalComment(message)) {
           return HtmlService.createHtmlOutput('OK');
         }

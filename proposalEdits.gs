@@ -59,6 +59,13 @@ function startTelegramProposalComment(chatId, messageId, token, transactions) {
     'You can use merchant names or item numbers, then follow up with “make it back” or another correction. If several purchases match, specify an amount or date. I’ll show the revised proposal for approval. Send /cancel to stop editing. This request expires after 5 minutes of inactivity.', chatId);
 }
 
+/** A Telegram reply to the latest proposal card explicitly targets that proposal. */
+function isTelegramProposalReply(message) {
+  if (!message || !message.reply_to_message || !message.chat) return false;
+  const latestMessageId = PropertiesService.getUserProperties().getProperty('latest_message_id_' + message.chat.id);
+  return Boolean(latestMessageId) && String(message.reply_to_message.message_id) === String(latestMessageId);
+}
+
 /** Returns true only when the incoming text belongs to an explicit proposal edit flow. */
 function handleTelegramProposalComment(message) {
   const text = String(message.text || '').trim();
@@ -78,10 +85,12 @@ function handleTelegramProposalComment(message) {
   }
   const userProps = PropertiesService.getUserProperties();
   const latestMessageId = userProps.getProperty('latest_message_id_' + chatId);
-  const isProposalReply = message.reply_to_message && latestMessageId &&
-    String(message.reply_to_message.message_id) === String(latestMessageId);
+  const isProposalReply = isTelegramProposalReply(message);
   const saved = cache.get(stateKey);
   if (!editCommand && !saved && !isProposalReply) return false;
+  // An explicit edit supersedes a pending Rename Merchant prompt, so the whole comment
+  // (e.g. merchant AND category) is interpreted instead of becoming a merchant name.
+  if (editCommand || isProposalReply) cache.remove('awaiting_merchant:' + chatId);
 
   let state;
   let snapshot;
@@ -100,7 +109,6 @@ function handleTelegramProposalComment(message) {
       state = rememberTelegramProposalComment(chatId, state ? state.messageId : latestMessageId, token, rows);
       context = getTelegramProposalCommentContext(chatId, token, rows);
     });
-    if (editCommand) cache.remove('awaiting_merchant:' + chatId);
     const comment = editCommand ? String(editCommand[1] || '').trim() : text;
     if (!comment) {
       sendTelegramMessage('💬 Type your changes using merchant names or item numbers, or send /cancel. Example: “Change Cold Storage to Дом.”', chatId);
