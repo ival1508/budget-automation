@@ -757,7 +757,22 @@ module.exports = test => {
     c.getTelegramFilePath = fileId => 'photos/' + fileId + '.jpg';
     c.fetchTelegramFileAsBase64 = filePath => ({ inlineData: { mimeType: 'image/png', data: filePath } });
 
-    // Gemini mock: photo 1 returns newest-first flows including NEGATIVE -2000; photo 2 returns summed OA+SA+MA balance
+    // Gemini mock returning REAL Gemini REST API envelopes (including thought:true part)
+    const wrapGeminiEnvelope = obj => ({
+      text: JSON.stringify({
+        candidates: [{
+          finishReason: 'STOP',
+          content: {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'Inspecting CPF screenshot balances and flows...' },
+              { text: JSON.stringify(obj) }
+            ]
+          }
+        }]
+      }),
+      modelUsed: 'gemini-4-hydrogen'
+    });
     const geminiCalls = [];
     c.callGeminiApiWithRetry = payload => {
       const parts = payload.contents[0].parts;
@@ -765,22 +780,18 @@ module.exports = test => {
       const hintText = parts.filter(p => p.text).map(p => p.text).join('\n');
       geminiCalls.push({ imgData, hasHint: /cpf_v/.test(hintText) });
       if (imgData === 'photos/cpf_txns.jpg') {
-        return {
-          text: JSON.stringify({
-            entries: [
-              { id: 'cpf_v', action: 'Deposit', value: 2960, currency: 'SGD', is_units: false, as_of: '2026-11-02', note: 'Google Oct contribution' },
-              { id: 'cpf_v', action: 'Withdrawal', value: -2000, currency: 'SGD', is_units: false, as_of: '2026-11-01', note: 'HDB/residential housing' }
-            ]
-          })
-        };
-      }
-      return {
-        text: JSON.stringify({
+        return wrapGeminiEnvelope({
           entries: [
-            { id: 'cpf_v', action: 'Value check-in', value: 44701.75, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'OA 11487.62 + SA 19776.81 + MA 13437.32' }
+            { id: 'cpf_v', action: 'Deposit', value: 2960, currency: 'SGD', is_units: false, as_of: '2026-11-02', note: 'Google Oct contribution' },
+            { id: 'cpf_v', action: 'Withdrawal', value: -2000, currency: 'SGD', is_units: false, as_of: '2026-11-01', note: 'HDB/residential housing' }
           ]
-        })
-      };
+        });
+      }
+      return wrapGeminiEnvelope({
+        entries: [
+          { id: 'cpf_v', action: 'Value check-in', value: 44701.75, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'OA 11487.62 + SA 19776.81 + MA 13437.32' }
+        ]
+      });
     };
 
     const sent = [];
@@ -866,7 +877,7 @@ module.exports = test => {
     assert.match(edited[1].html, /Recorded 2 Flows &amp; Locked 1 Check-in/);
   });
 
-  test('Step 3: Screenshot check-in forwards inlineData images, honors caption hints (Endowus V), and excludes Private Credit on StashAway V', c => {
+  test('Step 3: Screenshot check-in unwraps real Gemini REST envelopes, forwards inlineData images, honors caption hints (Endowus V), and excludes Private Credit on StashAway V', c => {
     const cacheMap = new Map();
     c.CacheService = {
       getScriptCache: () => ({
@@ -908,49 +919,76 @@ module.exports = test => {
       Asset_checkins: { values: checkinsValues, formulas: checkinsFormulas }
     }, 'wb-endowus-stash');
 
-    // 1. Endowus V screenshot wrapped in { inlineData } (as returned by fetchTelegramFileAsBase64) + caption hint `endowus_v`.
-    // Even if Gemini returns vague id "endowus", explicit caption hint resolves it to endowus_v!
-    let capturedParts = null;
-    c.callGeminiApiWithRetry = payload => {
-      capturedParts = payload.contents[0].parts;
-      return {
-        text: JSON.stringify({
-          entries: [{ id: 'endowus', action: 'Value check-in', value: 51897.34, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'Endowus latest investment value' }]
-        })
-      };
+    // Load real gemini.gs so the REAL callGeminiApiWithRetry -> buildGeminiRequestPayload ->
+    // UrlFetchApp.fetch -> unwrapGeminiCheckinJson_ contract is verified end-to-end!
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const vm = require('node:vm');
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'gemini.gs'), 'utf8'), c, { filename: 'gemini.gs' });
+
+    const capturedRequests = [];
+    let nextGeminiPayloadObj = null;
+    let wrapWithMarkdownFence = false;
+    c.UrlFetchApp = {
+      fetch: (url, opts) => {
+        const body = JSON.parse(opts.payload);
+        capturedRequests.push({ url, parts: body.contents[0].parts, generationConfig: body.generationConfig });
+        const jsonText = JSON.stringify(nextGeminiPayloadObj);
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            candidates: [{
+              finishReason: 'STOP',
+              content: {
+                role: 'model',
+                parts: [
+                  { thought: true, text: 'Reading portfolio breakdown from screenshot...' },
+                  { text: wrapWithMarkdownFence ? ('```json\n' + jsonText + '\n```') : jsonText }
+                ]
+              }
+            }]
+          })
+        };
+      }
     };
+
+    // 1. Endowus V screenshot wrapped in { inlineData } + caption hint `endowus_v`, with thought part + fenced JSON.
+    // Even if Gemini returns vague id "endowus", explicit caption hint resolves it to endowus_v!
+    nextGeminiPayloadObj = {
+      entries: [{ id: 'endowus', action: 'Value check-in', value: 51897.34, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'Endowus latest investment value' }]
+    };
+    wrapWithMarkdownFence = true;
     const endProp = c.prepareTelegramCheckinProposal({
       ss: wb,
       asOf: new Date('2026-11-30T10:18:00Z'),
       textArgs: 'endowus_v',
       mediaInputs: [{ inlineData: { mimeType: 'image/jpeg', data: 'ENDOWUS_B64' } }]
     });
-    assert.ok(capturedParts.some(p => p.inlineData && p.inlineData.data === 'ENDOWUS_B64'), 'inlineData image must be sent to Gemini');
+    assert.ok(capturedRequests[0].parts.some(p => p.inlineData && p.inlineData.data === 'ENDOWUS_B64'), 'inlineData image must be sent to Gemini');
     assert.equal(endProp.status, 'ready');
     assert.equal(endProp.proposal.entries[0].id, 'endowus_v');
     assert.equal(endProp.proposal.entries[0].sgd_value, 51897.34);
 
     // 2. StashAway V screenshot with NO caption hint; even if Gemini includes Private Credit in components & top header total,
     // deterministic filter strips Private Credit and sums ONLY General Investing + Healthcare Innovation + SRS 2025!
-    c.callGeminiApiWithRetry = () => ({
-      text: JSON.stringify({
-        entries: [{
-          id: 'stashaway_v',
-          action: 'Value check-in',
-          value: 390270.78,
-          currency: 'SGD',
-          is_units: false,
-          as_of: '2026-11-30',
-          components: [
-            { label: 'General Investing', value: 242949.64 },
-            { label: 'Healthcare Innovation', value: 33938.04 },
-            { label: 'SRS 2025', value: 2417.28 },
-            { label: 'Private Credit', value: 110965.82 }
-          ],
-          note: 'StashAway portfolios'
-        }]
-      })
-    });
+    nextGeminiPayloadObj = {
+      entries: [{
+        id: 'stashaway_v',
+        action: 'Value check-in',
+        value: 390270.78,
+        currency: 'SGD',
+        is_units: false,
+        as_of: '2026-11-30',
+        components: [
+          { label: 'General Investing', value: 242949.64 },
+          { label: 'Healthcare Innovation', value: 33938.04 },
+          { label: 'SRS 2025', value: 2417.28 },
+          { label: 'Private Credit', value: 110965.82 }
+        ],
+        note: 'StashAway portfolios'
+      }]
+    };
+    wrapWithMarkdownFence = false;
     const saProp = c.prepareTelegramCheckinProposal({
       ss: wb,
       asOf: new Date('2026-11-30T10:22:00Z'),
@@ -961,6 +999,27 @@ module.exports = test => {
     assert.equal(saProp.proposal.entries[0].id, 'stashaway_v');
     assert.equal(saProp.proposal.entries[0].sgd_value, 279304.96);
     assert.match(saProp.proposal.entries[0].note, /General Investing 242949\.64 \+ Healthcare Innovation 33938\.04 \+ SRS 2025 2417\.28 \(excl\. Private Credit\)/);
+
+    // 3. StashAway V screenshot if Gemini emits separate portfolio entries instead of `components`:
+    // Private Credit is dropped and the remaining 3 portfolios are summed cleanly (not overwritten by dedupe)!
+    nextGeminiPayloadObj = {
+      entries: [
+        { id: 'stashaway_v', action: 'Value check-in', value: 242949.64, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'General Investing' },
+        { id: 'stashaway_v', action: 'Value check-in', value: 33938.04, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'Healthcare Innovation' },
+        { id: 'stashaway_v', action: 'Value check-in', value: 2417.28, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'SRS 2025' },
+        { id: 'stashaway_v', action: 'Value check-in', value: 110965.82, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'Private Credit' }
+      ]
+    };
+    const saSplitProp = c.prepareTelegramCheckinProposal({
+      ss: wb,
+      asOf: new Date('2026-11-30T10:23:00Z'),
+      textArgs: 'stashaway_v',
+      mediaInputs: [{ inlineData: { mimeType: 'image/jpeg', data: 'STASHAWAY_B64' } }]
+    });
+    assert.equal(saSplitProp.status, 'ready');
+    assert.equal(saSplitProp.proposal.entries.length, 1);
+    assert.equal(saSplitProp.proposal.entries[0].id, 'stashaway_v');
+    assert.equal(saSplitProp.proposal.entries[0].sgd_value, 279304.96);
   });
 
   test('Step 3: YAHOO_PRICE fetches live & historical ES3.SI quotes, rolls weekends back to Friday close, caches results, and fails over to query2', c => {

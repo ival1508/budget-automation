@@ -1059,6 +1059,62 @@ function parseCheckinTextEntries(text, optCatalog, optSs, optAsOf) {
 }
 
 /**
+ * Unwraps the JSON payload returned by callGeminiApiWithRetry (which returns the raw
+ * Gemini REST API envelope `{ candidates: [{ content: { parts: [...] }, finishReason }] }`,
+ * possibly with `thought: true` reasoning parts before the answer part), while also
+ * accepting already-unwrapped JSON objects/strings in offline unit tests.
+ */
+function unwrapGeminiCheckinJson_(response) {
+  const rawText = String(typeof response === 'object' && response !== null ? (response.text || '') : (response || '')).trim();
+  const stripFences = s => String(s || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!rawText) {
+    throw new Error('Empty check-in extraction response from Gemini.');
+  }
+
+  let topLevel;
+  try {
+    topLevel = JSON.parse(stripFences(rawText));
+  } catch (e) {
+    throw new Error('Could not parse screenshot check-in response.');
+  }
+
+  if (topLevel && typeof topLevel === 'object' && !Array.isArray(topLevel) &&
+      (Array.isArray(topLevel.candidates) || topLevel.promptFeedback)) {
+    const candidate = Array.isArray(topLevel.candidates) ? topLevel.candidates[0] : null;
+    if (!candidate) {
+      const blockReason = topLevel.promptFeedback && topLevel.promptFeedback.blockReason;
+      Logger.log('Check-in Gemini returned no candidates' + (blockReason ? ' (blockReason=' + blockReason + ')' : ''));
+      throw new Error('Gemini returned no candidates for screenshot check-in.');
+    }
+    if (candidate.finishReason && candidate.finishReason !== 'STOP') {
+      Logger.log('Check-in Gemini non-STOP finishReason=' + candidate.finishReason);
+      throw new Error('Screenshot check-in extraction did not finish (' + candidate.finishReason + ').');
+    }
+    const parts = candidate.content && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+    const answerText = parts
+      .filter(part => part && !part.thought && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('')
+      .trim();
+    if (!answerText) {
+      throw new Error('Gemini returned no content text for screenshot check-in.');
+    }
+    try {
+      return JSON.parse(stripFences(answerText));
+    } catch (e) {
+      Logger.log('Check-in Gemini candidate JSON parse failed: ' + e.message + '; text=' + answerText.slice(0, 400));
+      throw new Error('Could not parse screenshot check-in response.');
+    }
+  }
+
+  return topLevel;
+}
+
+/**
  * Multimodal Gemini extractor for `/checkin` screenshots or free-form balance/flow messages.
  */
 function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
@@ -1076,7 +1132,7 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
     if (explicitHintTarget) return;
     const txt = typeof inp === 'string' ? inp.trim() : (inp && inp.text ? String(inp.text).trim() : '');
     if (txt) {
-      const m = matchCheckinTarget_(txt, catalog);
+      const m = matchCheckinTarget_(txt, catalog) || matchCheckinTarget_(txt.split(/[\s,;:|]+/)[0], catalog);
       if (m) explicitHintTarget = m;
     }
   });
@@ -1122,16 +1178,22 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
     }
   };
 
-  const response = callGeminiApiWithRetry(payload, apiKey, typeof TRANSACTION_MODEL_ID !== 'undefined' ? TRANSACTION_MODEL_ID : undefined);
-  let parsedJson = null;
-  try {
-    const cleanText = String(response && response.text || '').replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
-    parsedJson = JSON.parse(cleanText);
-  } catch (e) {
-    throw new Error('Could not parse screenshot check-in response.');
+  const preferredModel = typeof TRANSACTION_MODEL_ID !== 'undefined' ? TRANSACTION_MODEL_ID : undefined;
+  const fallbackModels = typeof GEMINI_INTAKE_FALLBACKS !== 'undefined' ? GEMINI_INTAKE_FALLBACKS : undefined;
+  const response = callGeminiApiWithRetry(payload, apiKey, preferredModel, fallbackModels);
+  const parsedJson = unwrapGeminiCheckinJson_(response);
+
+  const rawEntries = Array.isArray(parsedJson)
+    ? parsedJson
+    : (Array.isArray(parsedJson && parsedJson.entries)
+      ? parsedJson.entries
+      : (parsedJson && typeof parsedJson === 'object' && (parsedJson.id || parsedJson.value !== undefined)
+        ? [parsedJson]
+        : []));
+  if (!rawEntries.length && typeof Logger !== 'undefined' && Logger && typeof Logger.log === 'function') {
+    Logger.log('Check-in Gemini (' + ((response && response.modelUsed) || 'unknown') + ') returned 0 entries.');
   }
 
-  const rawEntries = Array.isArray(parsedJson && parsedJson.entries) ? parsedJson.entries : [];
   const status = readAssetCheckinStatus(optSs, optAsOf);
   const loans = readLoansStatus(optSs);
   const rates = readLiveFxAndPriceHelpers_(optSs);
@@ -1144,6 +1206,15 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
     const rawAction = String(item.action || '').trim();
     const isExplicitFlow = /^(?:deposit|vest(?:ing)?|buy|withdrawal|sell)$/i.test(rawAction);
     const isUnits = Boolean(item.is_units);
+    const rawNote = String(item.note || '').trim();
+
+    // If Gemini emitted Private Credit as its own standalone Value check-in entry for stashaway_v, drop it.
+    if (!isExplicitFlow && target.id === 'stashaway_v' &&
+        (!Array.isArray(item.components) || item.components.length === 0) &&
+        /private\s*credit|dad/i.test(rawNote) &&
+        !/general\s*investing|healthcare|srs/i.test(rawNote)) {
+      return;
+    }
 
     // Deterministic component sum + exclusion guardrail (e.g. strip Private Credit from stashaway_v).
     let numVal = parseNumericCell_(item && item.value);
@@ -1179,7 +1250,7 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
         flowDateObj,
         status,
         rates,
-        String(item.note || '').trim() || undefined
+        rawNote || undefined
       ));
       return;
     }
@@ -1198,7 +1269,7 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
         currency: 'SGD',
         as_of: String(item.as_of || '').trim(),
         basis_mode: 'statement_override',
-        note: String(item.note || 'Extracted from screenshot via /checkin').trim()
+        note: rawNote || 'Extracted from screenshot via /checkin'
       });
       return;
     }
@@ -1229,7 +1300,7 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
     const useLiveFormula = Boolean(isUnits && isLiveFormulaPriceAsset_(target));
     const finalNote = componentNote
       ? (componentNote + (target.id === 'stashaway_v' ? ' (excl. Private Credit)' : ''))
-      : String(item.note || 'Extracted from screenshot via /checkin').trim();
+      : (rawNote || 'Extracted from screenshot via /checkin');
     results.push({
       kind: 'asset',
       id: target.id,
@@ -1246,7 +1317,41 @@ function extractCheckinEntriesFromMedia(inputs, optCatalog, optSs, optAsOf) {
     });
   });
 
-  return results;
+  // If Gemini split a composite account (stashaway_v, cpf_v, cpf_r) into multiple sub-account Value check-in entries
+  // in the same screenshot instead of using `components`, merge them cleanly instead of letting dedupe drop earlier ones.
+  const compositeIds = { stashaway_v: true, cpf_v: true, cpf_r: true };
+  const mergedResults = [];
+  const compositeBuckets = new Map();
+  results.forEach(entry => {
+    if (entry.kind === 'asset' && compositeIds[entry.id]) {
+      if (!compositeBuckets.has(entry.id)) {
+        compositeBuckets.set(entry.id, []);
+        mergedResults.push({ __compositePlaceholder: entry.id });
+      }
+      compositeBuckets.get(entry.id).push(entry);
+    } else {
+      mergedResults.push(entry);
+    }
+  });
+
+  return mergedResults.map(entry => {
+    if (!entry || !entry.__compositePlaceholder) return entry;
+    const bucket = compositeBuckets.get(entry.__compositePlaceholder);
+    if (bucket.length === 1) return bucket[0];
+    // If one entry is already the sum of the others (within S$0.05), keep just that total entry to avoid double-counting.
+    for (let i = 0; i < bucket.length; i++) {
+      const othersSum = bucket.reduce((acc, item, j) => (j === i ? acc : acc + Number(item.sgd_value || 0)), 0);
+      if (Math.abs(Number(bucket[i].sgd_value || 0) - othersSum) <= 0.05) {
+        return bucket[i];
+      }
+    }
+    const summed = Number(bucket.reduce((acc, item) => acc + Number(item.sgd_value || 0), 0).toFixed(2));
+    const mergedNotes = bucket.map(item => item.note + ' (' + Number(item.sgd_value).toFixed(2) + ')').join(' + ');
+    return Object.assign({}, bucket[0], {
+      sgd_value: summed,
+      note: mergedNotes + (bucket[0].id === 'stashaway_v' ? ' (excl. Private Credit)' : '')
+    });
+  });
 }
 
 function getCheckinCache_() {
