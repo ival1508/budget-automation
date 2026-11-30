@@ -588,4 +588,118 @@ module.exports = test => {
     assert.equal(sellEntries[0].units_delta, 123);
     assert.equal(sellEntries[0].flow_date_iso, '2026-12-10');
   });
+
+  test('Step 3: /checkin locks month-end date while preserving live GOOGLEFINANCE formulas for GOOG, Saxo, ETH, STI ETF & FX assets', c => {
+    const cacheMap = new Map();
+    c.CacheService = {
+      getScriptCache: () => ({
+        get: k => cacheMap.get(k) || null,
+        put: (k, v) => { cacheMap.set(k, String(v)); },
+        remove: k => { cacheMap.delete(k); }
+      })
+    };
+    c.LockService = { getScriptLock: () => ({ hasLock: () => false, tryLock: () => true, waitLock: () => {}, releaseLock: () => {} }) };
+
+    const accounts = [
+      ['Order', 'Account ID', 'Asset', 'Active', 'Method', 'Input currency', 'Tracked scope', 'Price symbol', 'FX pair', 'Previous units or basis'],
+      [1, 'goog', 'GSU GOOG', true, 'Holdings × price', 'USD', 'Vested GOOG shares', 'NASDAQ:GOOG', 'USDSGD', 977.079],
+      [2, 'saxo', 'ETF - Saxo', true, 'Holdings × price', 'SGD', '432 LON:VWRA units', 'LON:VWRA', 'USDSGD', 432],
+      [3, 'eth', 'ETF - ETH', true, 'Holdings × price', 'SGD', 'ETH holdings', 'ETHSGD', '', 2.62234],
+      [4, 'sti_etf', 'ETF - STI', true, 'Holdings × price', 'SGD', '6,180 SGX:ES3 units', 'SGX:ES3', '', 6180],
+      [5, 'layan', 'Illiquid - Layan', true, 'Valuation × FX', 'THB', 'Layan basis', '', 'THBSGD', 7000000]
+    ];
+    const details = [
+      ['Date', 'Asset', 'Тип', 'Сумма', 'Before', 'After', 'Return', 'Price', 'Delta', 'Units', 'Notes', 'Key'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'GSU GOOG', 'Value check-in', 0, 343693, 343693, '', 351.76, 0, 977.079, 'DRAFT', '2026-11|goog'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'ETF - Saxo', 'Value check-in', 0, 101793, 101793, '', 235.63, 0, 432, 'DRAFT', '2026-11|saxo'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'ETF - ETH', 'Value check-in', 0, 5600, 5600, '', 2135.69, 0, 2.62234, 'DRAFT', '2026-11|eth'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'ETF - STI', 'Value check-in', 0, 35720.4, 35720.4, '', 5.78, 0, 6180, 'DRAFT', '2026-11|sti_etf'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'Illiquid - Layan', 'Value check-in', 0, 266732, 266732, '', '', '', '', 'DRAFT', '2026-11|layan']
+    ];
+    const checkinsValues = [
+      ['Month', 'Asset', 'Status', 'Confirmed SGD', 'As-of', 'Evidence', 'Draft', 'Row', 'Key', 'Curr', 'N', 'FX', 'FXD', 'Q', 'QD', 'Units', 'Cash', 'Scope', 'Cap', 'Lock', 'Flows', 'Notes', 'Expected'],
+      [46356, 'GSU GOOG', 'Pending', '', '', '', 343693, 2, '2026-11|goog', 'USD', '', '', '', '', '', 977.079, '', '', '', '', 'Pending', '', 5],
+      [46356, 'ETF - Saxo', 'Pending', '', '', '', 101793, 3, '2026-11|saxo', 'SGD', '', '', '', '', '', 432, '', '', '', '', 'Pending', '', 5],
+      [46356, 'ETF - ETH', 'Pending', '', '', '', 5600, 4, '2026-11|eth', 'SGD', '', '', '', '', '', 2.62234, '', '', '', '', 'Pending', '', 5],
+      [46356, 'ETF - STI', 'Pending', '', '', '', 35720.4, 5, '2026-11|sti_etf', 'SGD', '', '', '', '', '', 6180, '', '', '', '', 'Pending', '', 5],
+      [46356, 'Illiquid - Layan', 'Pending', '', '', '', 266732, 6, '2026-11|layan', 'THB', '', '', '', '', '', '', '', '', '', '', 'Pending', '', 5]
+    ];
+    const checkinsFormulas = checkinsValues.map((r, i) => {
+      const f = Array(23).fill('');
+      if (i >= 1) f[7] = `=IFERROR(MATCH(I${i + 1};Assets_details!$L:$L;0);"")`;
+      return f;
+    });
+    const wb = makeWorkbook({
+      Summary: buildPromotedSummarySpec(),
+      Asset_checkin_accounts: accounts,
+      Assets_details: details,
+      Asset_checkins: { values: checkinsValues, formulas: checkinsFormulas }
+    }, 'wb-live-formula');
+
+    // Bare IDs (`goog, saxo, eth, sti`) + `layan unchanged` should all lock the date & keep live GOOGLEFINANCE formulas
+    const prop = c.prepareTelegramCheckinProposal({
+      ss: wb,
+      asOf: new Date('2026-11-30T10:00:00Z'),
+      textArgs: 'goog, saxo, eth, sti, layan unchanged'
+    });
+    assert.equal(prop.status, 'ready');
+    assert.equal(prop.proposal.entries.length, 5);
+    assert.ok(prop.proposal.entries.every(e => e.use_live_formula === true));
+    assert.match(prop.html, /live GOOGLEFINANCE · date locked to 2026-11-30/);
+    assert.match(prop.html, /live FX formula · date locked to 2026-11-30/);
+
+    const commitRes = c.commitPendingCheckin(prop.token, wb, new Date('2026-11-30T10:05:00Z'));
+    assert.equal(commitRes.status, 'committed');
+    assert.equal(commitRes.checkin_status.all_locked, true);
+
+    const det = wb.getSheetByName('Assets_details');
+    const chk = wb.getSheetByName('Asset_checkins');
+
+    // GOOG (row 2): literal date serial 46356, Col E = ROUND(H2*J2;2), Col H = NASDAQ:GOOG * USDSGD, Col J = 977.079
+    assert.equal(det.getRange('A2').getValue(), 46356);
+    assert.equal(det.getRange('A2').getFormula(), '');
+    assert.equal(det.getRange('E2').getFormula(), '=ROUND(H2*J2;2)');
+    assert.equal(
+      det.getRange('H2').getFormula(),
+      '=IFNA(INDEX(GOOGLEFINANCE("NASDAQ:GOOG";"price";A2);2;2);GOOGLEFINANCE("NASDAQ:GOOG"))*IFNA(INDEX(GOOGLEFINANCE("USDSGD";"price";A2);2;2);GOOGLEFINANCE("USDSGD"))'
+    );
+    assert.equal(det.getRange('J2').getValue(), 977.079);
+    assert.equal(chk.getRange('D2').getFormula(), '=IF(H2="";"";INDEX(Assets_details!$F:$F;H2))');
+
+    // Saxo (row 3): LON:VWRA * USDSGD, 432 units
+    assert.equal(det.getRange('A3').getValue(), 46356);
+    assert.equal(det.getRange('E3').getFormula(), '=ROUND(H3*J3;2)');
+    assert.equal(
+      det.getRange('H3').getFormula(),
+      '=IFNA(INDEX(GOOGLEFINANCE("LON:VWRA";"price";A3);2;2);GOOGLEFINANCE("LON:VWRA"))*IFNA(INDEX(GOOGLEFINANCE("USDSGD";"price";A3);2;2);GOOGLEFINANCE("USDSGD"))'
+    );
+    assert.equal(det.getRange('J3').getValue(), 432);
+
+    // ETH (row 4): ETHSGD live formula, 2.62234 units
+    assert.equal(det.getRange('A4').getValue(), 46356);
+    assert.equal(det.getRange('E4').getFormula(), '=ROUND(H4*J4;2)');
+    assert.equal(
+      det.getRange('H4').getFormula(),
+      '=IFNA(INDEX(GOOGLEFINANCE("ETHSGD";"price";A4);2;2);GOOGLEFINANCE("ETHSGD"))'
+    );
+    assert.equal(det.getRange('J4').getValue(), 2.62234);
+
+    // STI ETF (row 5): SGX:ES3 with fallback 5,78, 6180 units
+    assert.equal(det.getRange('A5').getValue(), 46356);
+    assert.equal(det.getRange('E5').getFormula(), '=ROUND(H5*J5;2)');
+    assert.equal(
+      det.getRange('H5').getFormula(),
+      '=IFERROR(IFNA(INDEX(GOOGLEFINANCE("SGX:ES3";"price";A5);2;2);GOOGLEFINANCE("SGX:ES3"));5,78)'
+    );
+    assert.equal(det.getRange('J5').getValue(), 6180);
+
+    // Layan (row 6): date locked + live THBSGD FX formula preserved
+    assert.equal(det.getRange('A6').getValue(), 46356);
+    assert.equal(
+      det.getRange('E6').getFormula(),
+      '=7000000*IFNA(INDEX(GOOGLEFINANCE("THBSGD";"price";A6);2;2);GOOGLEFINANCE("THBSGD"))'
+    );
+    assert.equal(chk.getRange('D6').getFormula(), '=IF(H6="";"";INDEX(Assets_details!$F:$F;H6))');
+  });
 };
+
