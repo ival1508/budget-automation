@@ -655,10 +655,10 @@ module.exports = test => {
     const det = wb.getSheetByName('Assets_details');
     const chk = wb.getSheetByName('Asset_checkins');
 
-    // GOOG (row 2): literal date serial 46356, Col E = ROUND(H2*J2;2), Col H = NASDAQ:GOOG * USDSGD, Col J = 977.079
+    // GOOG (row 2): literal date serial 46356, Col E = H2*J2, Col H = NASDAQ:GOOG * USDSGD, Col J = 977.079
     assert.equal(det.getRange('A2').getValue(), 46356);
     assert.equal(det.getRange('A2').getFormula(), '');
-    assert.equal(det.getRange('E2').getFormula(), '=ROUND(H2*J2;2)');
+    assert.equal(det.getRange('E2').getFormula(), '=H2*J2');
     assert.equal(
       det.getRange('H2').getFormula(),
       '=IFNA(INDEX(GOOGLEFINANCE("NASDAQ:GOOG";"price";A2);2;2);GOOGLEFINANCE("NASDAQ:GOOG"))*IFNA(INDEX(GOOGLEFINANCE("USDSGD";"price";A2);2;2);GOOGLEFINANCE("USDSGD"))'
@@ -668,7 +668,7 @@ module.exports = test => {
 
     // Saxo (row 3): LON:VWRA * USDSGD, 432 units
     assert.equal(det.getRange('A3').getValue(), 46356);
-    assert.equal(det.getRange('E3').getFormula(), '=ROUND(H3*J3;2)');
+    assert.equal(det.getRange('E3').getFormula(), '=H3*J3');
     assert.equal(
       det.getRange('H3').getFormula(),
       '=IFNA(INDEX(GOOGLEFINANCE("LON:VWRA";"price";A3);2;2);GOOGLEFINANCE("LON:VWRA"))*IFNA(INDEX(GOOGLEFINANCE("USDSGD";"price";A3);2;2);GOOGLEFINANCE("USDSGD"))'
@@ -677,19 +677,19 @@ module.exports = test => {
 
     // ETH (row 4): ETHSGD live formula, 2.62234 units
     assert.equal(det.getRange('A4').getValue(), 46356);
-    assert.equal(det.getRange('E4').getFormula(), '=ROUND(H4*J4;2)');
+    assert.equal(det.getRange('E4').getFormula(), '=H4*J4');
     assert.equal(
       det.getRange('H4').getFormula(),
       '=IFNA(INDEX(GOOGLEFINANCE("ETHSGD";"price";A4);2;2);GOOGLEFINANCE("ETHSGD"))'
     );
     assert.equal(det.getRange('J4').getValue(), 2.62234);
 
-    // STI ETF (row 5): SGX:ES3 with fallback 5,78, 6180 units
+    // STI ETF (row 5): YAHOO_PRICE("ES3.SI";A5) with fallback 5,78, 6180 units
     assert.equal(det.getRange('A5').getValue(), 46356);
-    assert.equal(det.getRange('E5').getFormula(), '=ROUND(H5*J5;2)');
+    assert.equal(det.getRange('E5').getFormula(), '=H5*J5');
     assert.equal(
       det.getRange('H5').getFormula(),
-      '=IFERROR(IFNA(INDEX(GOOGLEFINANCE("SGX:ES3";"price";A5);2;2);GOOGLEFINANCE("SGX:ES3"));5,78)'
+      '=IFERROR(YAHOO_PRICE("ES3.SI";A5);5,78)'
     );
     assert.equal(det.getRange('J5').getValue(), 6180);
 
@@ -962,7 +962,76 @@ module.exports = test => {
     assert.equal(saProp.proposal.entries[0].sgd_value, 279304.96);
     assert.match(saProp.proposal.entries[0].note, /General Investing 242949\.64 \+ Healthcare Innovation 33938\.04 \+ SRS 2025 2417\.28 \(excl\. Private Credit\)/);
   });
+
+  test('Step 3: YAHOO_PRICE fetches live & historical ES3.SI quotes, rolls weekends back to Friday close, caches results, and fails over to query2', c => {
+    const cacheMap = new Map();
+    c.CacheService = {
+      getScriptCache: () => ({
+        get: k => cacheMap.get(k) || null,
+        put: (k, v) => { cacheMap.set(k, String(v)); },
+        remove: k => { cacheMap.delete(k); }
+      })
+    };
+
+    const calls = [];
+    c.UrlFetchApp = {
+      fetch: url => {
+        calls.push(url);
+        // Simulate query1 transient 429 on first historical call to verify failover to query2
+        if (calls.length === 1 && url.includes('query1.finance.yahoo.com')) {
+          return { getResponseCode: () => 429, getContentText: () => 'rate limited' };
+        }
+        if (url.includes('period1=')) {
+          // Historical bars: Fri 2026-10-30 close 5.04, Mon 2026-11-02 close 5.09 (SGX GMT+8)
+          const friTs = Math.floor(Date.UTC(2026, 9, 30, 9, 0, 0) / 1000);
+          const monTs = Math.floor(Date.UTC(2026, 10, 2, 9, 0, 0) / 1000);
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({
+              chart: {
+                result: [{
+                  meta: { gmtoffset: 28800, regularMarketPrice: 5.11 },
+                  timestamp: [friTs, monTs],
+                  indicators: { quote: [{ close: [5.04, 5.09] }] }
+                }]
+              }
+            })
+          };
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            chart: {
+              result: [{
+                meta: { gmtoffset: 28800, regularMarketPrice: 5.075 },
+                timestamp: [Math.floor(Date.UTC(2026, 10, 30, 9, 0, 0) / 1000)],
+                indicators: { quote: [{ close: [5.075] }] }
+              }]
+            }
+          })
+        };
+      }
+    };
+
+    // 1. Historical Saturday (2026-10-31): query1 429 fails over to query2, picks Fri 2026-10-30 close (5.04) NOT Mon 5.09!
+    const octPx = c.YAHOO_PRICE('SGX:ES3', '2026-10-31');
+    assert.equal(octPx, 5.04);
+    assert.equal(calls.length, 2);
+    assert.match(calls[0], /query1\.finance\.yahoo\.com\/v8\/finance\/chart\/ES3\.SI/);
+    assert.match(calls[1], /query2\.finance\.yahoo\.com\/v8\/finance\/chart\/ES3\.SI/);
+
+    // 2. Second lookup for same locked date hits ScriptCache (zero extra fetches!)
+    const octCached = c.YAHOO_PRICE('ES3.SI', '2026-10-31');
+    assert.equal(octCached, 5.04);
+    assert.equal(calls.length, 2);
+
+    // 3. Live lookup (no date) returns regularMarketPrice (5.075)
+    const livePx = c.YAHOO_PRICE('ES3.SI');
+    assert.equal(livePx, 5.075);
+    assert.equal(calls.length, 3);
+  });
 };
+
 
 
 

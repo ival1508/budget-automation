@@ -635,6 +635,166 @@ function parseCheckinFlowDate_(rawDate, optAsOf) {
   return { iso: iso, serial: serial, ym: iso.slice(0, 7) };
 }
 
+function normalizeYahooTicker_(rawTicker) {
+  const s = String(rawTicker || '').trim().toUpperCase();
+  if (!s) return '';
+  if (/^SGX:/i.test(s)) return s.replace(/^SGX:/i, '') + '.SI';
+  if (/^LON:/i.test(s)) return s.replace(/^LON:/i, '') + '.L';
+  if (/^(?:NASDAQ|NYSE|NYSEARCA):/i.test(s)) return s.replace(/^(?:NASDAQ|NYSE|NYSEARCA):/i, '');
+  return s;
+}
+
+function parseYahooAsOfDate_(rawDate) {
+  if (rawDate === null || rawDate === undefined || rawDate === '') return null;
+  if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+    const p = typeof calendarDateParts === 'function'
+      ? calendarDateParts(rawDate)
+      : { year: rawDate.getUTCFullYear(), month: rawDate.getUTCMonth() + 1, day: rawDate.getUTCDate() };
+    return {
+      iso: p.year + '-' + String(p.month).padStart(2, '0') + '-' + String(p.day).padStart(2, '0'),
+      endOfDayUtcSec: Math.floor(Date.UTC(p.year, p.month - 1, p.day, 23, 59, 59) / 1000)
+    };
+  }
+  if (typeof rawDate === 'number' && Number.isFinite(rawDate) && rawDate > 25000) {
+    const dt = new Date(Date.UTC(1899, 11, 30) + Math.round(rawDate) * 86400000);
+    const y = dt.getUTCFullYear();
+    const mo = dt.getUTCMonth() + 1;
+    const dy = dt.getUTCDate();
+    return {
+      iso: y + '-' + String(mo).padStart(2, '0') + '-' + String(dy).padStart(2, '0'),
+      endOfDayUtcSec: Math.floor(Date.UTC(y, mo - 1, dy, 23, 59, 59) / 1000)
+    };
+  }
+  const parsed = parseCheckinFlowDate_(rawDate);
+  if (parsed && parsed.iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(parsed.iso);
+    if (m) {
+      return {
+        iso: parsed.iso,
+        endOfDayUtcSec: Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59) / 1000)
+      };
+    }
+  }
+  return null;
+}
+
+function parseYahooChartClosePrice_(parsedJson, asOfObj, isHistorical) {
+  const result = parsedJson && parsedJson.chart && Array.isArray(parsedJson.chart.result)
+    ? parsedJson.chart.result[0]
+    : null;
+  if (!result) return null;
+
+  const meta = result.meta || {};
+  const gmtOffset = Number(meta.gmtoffset) || 0;
+  const timestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+  const closes = result.indicators && Array.isArray(result.indicators.quote) && result.indicators.quote[0] &&
+    Array.isArray(result.indicators.quote[0].close)
+    ? result.indicators.quote[0].close
+    : [];
+
+  let latestValidClose = null;
+  let matchingHistoricalClose = null;
+  for (let i = 0; i < timestamps.length; i++) {
+    const px = Number(closes[i]);
+    const ts = Number(timestamps[i]);
+    if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(ts)) continue;
+    latestValidClose = px;
+    if (asOfObj && asOfObj.iso) {
+      const localDt = new Date((ts + gmtOffset) * 1000);
+      const barIso = localDt.getUTCFullYear() + '-' +
+        String(localDt.getUTCMonth() + 1).padStart(2, '0') + '-' +
+        String(localDt.getUTCDate()).padStart(2, '0');
+      if (barIso <= asOfObj.iso) {
+        matchingHistoricalClose = px;
+      }
+    }
+  }
+
+  if (isHistorical) {
+    if (matchingHistoricalClose !== null) return matchingHistoricalClose;
+    if (latestValidClose !== null) return latestValidClose;
+  }
+
+  const livePx = Number(meta.regularMarketPrice);
+  if (Number.isFinite(livePx) && livePx > 0) return livePx;
+  if (matchingHistoricalClose !== null) return matchingHistoricalClose;
+  if (latestValidClose !== null) return latestValidClose;
+  const prevClose = Number(meta.chartPreviousClose);
+  return Number.isFinite(prevClose) && prevClose > 0 ? prevClose : null;
+}
+
+/**
+ * Fetches a live or historical closing price from Yahoo Finance (e.g. ES3.SI / SGX:ES3),
+ * cached via ScriptCache (15m for live/today, 6h for locked historical dates).
+ *
+ * @param {string} ticker Ticker symbol (e.g. "ES3.SI" or "SGX:ES3").
+ * @param {Date|string|number} [optAsOfDate] Optional valuation date; locks to close on or before this date.
+ * @return {number} Unit closing/market price in the ticker's native currency.
+ * @customfunction
+ */
+function YAHOO_PRICE(ticker, optAsOfDate) {
+  const sym = normalizeYahooTicker_(ticker);
+  if (!sym) throw new Error('Ticker is required.');
+
+  const asOf = parseYahooAsOfDate_(optAsOfDate);
+  const todayParts = typeof calendarDateParts === 'function'
+    ? calendarDateParts(new Date())
+    : { year: new Date().getUTCFullYear(), month: new Date().getUTCMonth() + 1, day: new Date().getUTCDate() };
+  const todayIso = todayParts.year + '-' + String(todayParts.month).padStart(2, '0') + '-' + String(todayParts.day).padStart(2, '0');
+  const isHistorical = Boolean(asOf && asOf.iso < todayIso);
+
+  const cache = getCheckinCache_();
+  const cacheKey = 'yahoo_px_' + sym + '_' + (asOf ? asOf.iso : 'live');
+  if (cache) {
+    try {
+      const cached = cache.get(cacheKey);
+      if (cached !== null && cached !== undefined && cached !== '') {
+        const cachedNum = Number(cached);
+        if (Number.isFinite(cachedNum) && cachedNum > 0) return cachedNum;
+      }
+    } catch (_) {}
+  }
+
+  const query = isHistorical
+    ? ('?period1=' + (asOf.endOfDayUtcSec - 10 * 86400) + '&period2=' + (asOf.endOfDayUtcSec + 86400) + '&interval=1d')
+    : '?range=5d&interval=1d';
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let lastError = 'Yahoo Finance request failed';
+
+  for (let i = 0; i < hosts.length; i++) {
+    try {
+      const url = 'https://' + hosts[i] + '/v8/finance/chart/' + encodeURIComponent(sym) + query;
+      const resp = UrlFetchApp.fetch(url, {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; BudgetAutomation/1.0)',
+          'Accept': 'application/json'
+        }
+      });
+      if (resp.getResponseCode() !== 200) {
+        lastError = 'HTTP ' + resp.getResponseCode();
+        continue;
+      }
+      const parsed = JSON.parse(resp.getContentText());
+      const px = parseYahooChartClosePrice_(parsed, asOf, isHistorical);
+      if (px !== null && Number.isFinite(px) && px > 0) {
+        if (cache) {
+          try {
+            cache.put(cacheKey, String(px), isHistorical ? 21600 : 900);
+          } catch (_) {}
+        }
+        return px;
+      }
+      lastError = 'No quote data for ' + sym;
+    } catch (err) {
+      lastError = err && err.message ? err.message : String(err);
+    }
+  }
+
+  throw new Error('YAHOO_PRICE(' + sym + '): ' + lastError);
+}
+
 function isLiveFormulaPriceAsset_(acctSpec) {
   return Boolean(acctSpec && String(acctSpec.symbol || '').trim());
 }
@@ -650,11 +810,16 @@ function buildAssetUnitPriceFormula_(acctSpec, rowNum, fallbackPx) {
     return `=IFNA(INDEX(GOOGLEFINANCE("${sym}";"price";A${rowNum});2;2);GOOGLEFINANCE("${sym}"))*IFNA(INDEX(GOOGLEFINANCE("${fx}";"price";A${rowNum});2;2);GOOGLEFINANCE("${fx}"))`;
   }
   if (sym) {
-    const liveExpr = `IFNA(INDEX(GOOGLEFINANCE("${sym}";"price";A${rowNum});2;2);GOOGLEFINANCE("${sym}"))`;
-    if (/^SGX:/i.test(sym) || (Number.isFinite(Number(fallbackPx)) && Number(fallbackPx) > 0 && !/^ETH/i.test(sym))) {
+    if (/^SGX:/i.test(sym)) {
+      const yahooSym = normalizeYahooTicker_(sym);
       const fb = Number.isFinite(Number(fallbackPx)) && Number(fallbackPx) > 0
         ? String(Number(fallbackPx)).replace('.', ',')
-        : '0';
+        : '5,78';
+      return `=IFERROR(YAHOO_PRICE("${yahooSym}";A${rowNum});${fb})`;
+    }
+    const liveExpr = `IFNA(INDEX(GOOGLEFINANCE("${sym}";"price";A${rowNum});2;2);GOOGLEFINANCE("${sym}"))`;
+    if (Number.isFinite(Number(fallbackPx)) && Number(fallbackPx) > 0 && !/^ETH/i.test(sym)) {
+      const fb = String(Number(fallbackPx)).replace('.', ',');
       return `=IFERROR(${liveExpr};${fb})`;
     }
     return `=${liveExpr}`;
@@ -1517,7 +1682,7 @@ function ensureSingleAssetCheckinRowUnlocked_(ss, targetYm, acctSpec, expectedCo
     const isLiveFx = isLiveFormulaFxAsset_(acctSpec);
     const fallbackPx = acctSpec.id === 'sti_etf' ? 5.78 : null;
     const colE = isLivePrice
-      ? `=ROUND(H${detRowNum}*J${detRowNum};2)`
+      ? `=H${detRowNum}*J${detRowNum}`
       : (isLiveFx ? (buildAssetFxValueFormula_(acctSpec, detRowNum, acctSpec.defaultUnits) || 0) : 0);
     const colH = isLivePrice ? buildAssetUnitPriceFormula_(acctSpec, detRowNum, fallbackPx) : '';
     const colI = isLivePrice ? 0 : '';
@@ -1839,7 +2004,7 @@ function commitPendingCheckin(token, optSs, optNow) {
         const auditNote = `LOCKED ${targetYm}|${entry.id}; ${isoNow}. Date locked (${monthEndIso}) with ${confirmedUnits} units × live GOOGLEFINANCE formula via ${proposal.source}. ${entry.note || ''}`.trim();
 
         details.getRange(detR, 5, 1, 2).setValues([[
-          `=ROUND(H${detR}*J${detR};2)`,
+          `=H${detR}*J${detR}`,
           `=IF(C${detR}="Deposit";E${detR}+D${detR};E${detR}-D${detR})`
         ]]);
         details.getRange(detR, 8, 1, 3).setValues([[pxFormula, 0, confirmedUnits]]);
