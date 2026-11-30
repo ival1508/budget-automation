@@ -1087,4 +1087,5 @@ require('./step2-trip-capital-regressions.cjs')(test);
 require('./step3-loans-checkin-regressions.cjs')(test);
 require('./step4-subscriptions-regressions.cjs')(test);
 require('./step5-kids-regressions.cjs')(test);
+require('./cross-border-dedupe-regressions.cjs')(test);
 console.log(`${passed} tests passed; ${assertions} existing assertions checked; all .gs files parsed.`);

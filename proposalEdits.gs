@@ -226,8 +226,11 @@ function applyProposalEditPlan(transactions, plan) {
     Object.assign(candidate, changes);
     candidate.manual_merchant_category = true;
     const identityChanged = fields.some(field => ['where', 'amount', 'currency', 'date', 'account'].includes(field));
-    if (identityChanged) candidate.flags = (candidate.flags || []).filter(flag =>
-      !['possible_duplicate', 'force_add', 'skipped'].includes(flag));
+    if (identityChanged) {
+      candidate.flags = (candidate.flags || []).filter(flag =>
+        !['possible_duplicate', 'force_add', 'skipped'].includes(flag));
+      delete candidate.duplicate_match;
+    }
     if (candidate.currency !== 'SGD' && (fields.includes('currency') || fields.includes('amount')) &&
         !Object.prototype.hasOwnProperty.call(changes, 'amount_sgd')) candidate.amount_sgd = null;
     if (candidate.currency === 'SGD' && Object.prototype.hasOwnProperty.call(changes, 'amount_sgd') &&

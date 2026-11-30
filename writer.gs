@@ -408,6 +408,7 @@ function flagExistingDuplicates(transactions) {
     const existingValues = sheet.getRange(startRow, 1, numRows, 10).getValues();
     const existingExactKeys = new Set();
     const existingFuzzyKeys = new Map();
+    const existingByWhere = new Map();
     const existingPaymentKeys = new Set();
     const existingReceiptParents = new Set();
 
@@ -415,9 +416,11 @@ function flagExistingDuplicates(transactions) {
       const row = existingValues[i];
       const dateStr = formatSheetDate(row[0]);
       const accountStr = String(row[1] || '').trim();
+      const typeStr = String(row[2] || '').trim();
       const amountNum = Number(row[3]) || 0;
+      const amountSgdNum = Number(row[4]) || amountNum;
       const whereStr = String(row[8] || '').trim();
-      if ([TRANSACTION_TYPES.EXPENSE, TRANSACTION_TYPES.FIXED_EXPENSE.trim()].includes(String(row[2]).trim()) && amountNum > 0) {
+      if ([TRANSACTION_TYPES.EXPENSE, TRANSACTION_TYPES.FIXED_EXPENSE.trim()].includes(typeStr) && amountNum > 0) {
         existingReceiptParents.add(generateDedupeKey(dateStr, accountStr, amountNum, ''));
       }
       const paymentKey = dbsCreditCardPaymentKey({ date: dateStr, account: accountStr,
@@ -434,12 +437,27 @@ function flagExistingDuplicates(transactions) {
             existingFuzzyKeys.set(k, { date: dateStr, account: accountStr, amount: amountNum, where: whereStr });
           }
         });
+
+        const compWhere = compactWhere(whereStr);
+        if (compWhere && amountSgdNum > 0 && !paymentKey) {
+          if (!existingByWhere.has(compWhere)) existingByWhere.set(compWhere, []);
+          existingByWhere.get(compWhere).push({
+            date: dateStr,
+            account: accountStr,
+            type: typeStr,
+            amount: amountNum,
+            amount_sgd: amountSgdNum,
+            currency: 'SGD',
+            where: whereStr
+          });
+        }
       }
     }
 
     // Intra-batch sets to catch duplicates in the same batch/message
     const seenInBatchExact = new Set();
     const seenInBatchFuzzy = new Set();
+    const seenInBatchByWhere = new Map();
 
     // Check incoming transactions against existing sheet keys & intra-batch duplicates
     for (let j = 0; j < transactions.length; j++) {
@@ -448,10 +466,11 @@ function flagExistingDuplicates(transactions) {
       const itemExactKey = generateDedupeKey(item.date, item.account, item.amount, item.where);
       item.dedupe_key = itemExactKey;
       const itemFuzzyKeys = generateFuzzyDedupeKeys(item.date, item.account, item.amount, item.where);
+      const itemCompWhere = compactWhere(item.where);
       const paymentKey = dbsCreditCardPaymentKey(item);
 
       let isDuplicate = false;
-      let matchedInfo = null;
+      let duplicateMatch = null;
 
       // 1. Check against sheet database
       if (paymentKey) {
@@ -466,8 +485,20 @@ function flagExistingDuplicates(transactions) {
         for (let k = 0; k < itemFuzzyKeys.length; k++) {
           if (existingFuzzyKeys.has(itemFuzzyKeys[k])) {
             isDuplicate = true;
-            matchedInfo = existingFuzzyKeys.get(itemFuzzyKeys[k]);
             break;
+          }
+        }
+        if (!isDuplicate && itemCompWhere && typeof findCrossBorderFeeDuplicate === 'function') {
+          const feeMatch = findCrossBorderFeeDuplicate(item, existingByWhere.get(itemCompWhere));
+          if (feeMatch) {
+            isDuplicate = true;
+            duplicateMatch = {
+              kind: 'cross_border_fee',
+              date: feeMatch.date,
+              account: feeMatch.account,
+              amount: feeMatch.amount_sgd || feeMatch.amount,
+              where: feeMatch.where
+            };
           }
         }
       }
@@ -489,12 +520,31 @@ function flagExistingDuplicates(transactions) {
               break;
             }
           }
+          if (!isDuplicate && !paymentKey && itemCompWhere && typeof findCrossBorderFeeDuplicate === 'function') {
+            const batchFeeMatch = findCrossBorderFeeDuplicate(item, seenInBatchByWhere.get(itemCompWhere));
+            if (batchFeeMatch) {
+              isDuplicate = true;
+              duplicateMatch = {
+                kind: 'cross_border_fee',
+                date: normalizeDateString(batchFeeMatch.date),
+                account: batchFeeMatch.account || DEFAULT_ACCOUNT,
+                amount: resolveSgdComparisonAmount(batchFeeMatch),
+                where: batchFeeMatch.where,
+                intra_batch: true
+              };
+            }
+          }
         }
       }
 
       // Record in batch trackers
       seenInBatchExact.add(itemExactKey);
       itemFuzzyKeys.forEach(k => seenInBatchFuzzy.add(k));
+      if (!paymentKey && itemCompWhere && typeof resolveSgdComparisonAmount === 'function' &&
+          resolveSgdComparisonAmount(item) > 0) {
+        if (!seenInBatchByWhere.has(itemCompWhere)) seenInBatchByWhere.set(itemCompWhere, []);
+        seenInBatchByWhere.get(itemCompWhere).push(item);
+      }
 
       item.flags = item.flags || [];
       const isForced = item.flags.includes('force_add');
@@ -503,11 +553,19 @@ function flagExistingDuplicates(transactions) {
         if (!item.flags.includes('possible_duplicate')) {
           item.flags.push('possible_duplicate');
         }
+        if (duplicateMatch) {
+          item.duplicate_match = duplicateMatch;
+        } else {
+          delete item.duplicate_match;
+        }
         item.needs_review = true;
-        Logger.log(`⚠️ Duplicate flagged: ${item.where} (S$${item.amount} on ${item.date})`);
+        Logger.log(duplicateMatch
+          ? `⚠️ Cross-border ~1% fee duplicate flagged: ${item.where} (S$${item.amount} on ${item.date} vs S$${duplicateMatch.amount} on ${duplicateMatch.date})`
+          : `⚠️ Duplicate flagged: ${item.where} (S$${item.amount} on ${item.date})`);
       } else if (!isDuplicate && !isForced) {
         // Clear stale possible_duplicate flag if user edited item to no longer match
         item.flags = item.flags.filter(f => f !== 'possible_duplicate');
+        delete item.duplicate_match;
         
         const hasOtherFlags = item.flags.length > 0;
         const hasLowConf = item.confidence && (item.confidence.category < 0.8 || item.confidence.amount < 0.9);

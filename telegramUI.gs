@@ -110,9 +110,16 @@ function formatReviewReasons(item) {
   if (hasFlags && item.flags.indexOf('force_add') !== -1) {
     reasons.push('✅ <b>Force Add Enabled:</b> Will be logged as a legitimate separate purchase.');
   } else if (hasFlags && item.flags.indexOf('possible_duplicate') !== -1) {
-    reasons.push(proposalNeedsReceiptAttachment(item)
-      ? '🧾 <i>A matching payment is already recorded. Review it before adding line items.</i>'
-      : '🔁 <i>Possible duplicate of an earlier charge today (will confirm on approve)</i>');
+    if (proposalNeedsReceiptAttachment(item)) {
+      reasons.push('🧾 <i>A matching payment is already recorded. Review it before adding line items.</i>');
+    } else if (item.duplicate_match && item.duplicate_match.kind === 'cross_border_fee') {
+      const m = item.duplicate_match;
+      reasons.push('🔁 <i>Possible ~1% cross-border fee duplicate of ' +
+        '<b>' + escapeProposalCommentHtml(m.where) + '</b> (S$' + Number(m.amount).toFixed(2) +
+        ' on ' + escapeProposalCommentHtml(m.date) + ') — will confirm on approve</i>');
+    } else {
+      reasons.push('🔁 <i>Possible duplicate of an earlier charge today (will confirm on approve)</i>');
+    }
   }
 
   // 5. Low AI Confidence Check
@@ -609,11 +616,18 @@ function sendDuplicateWizardMessage(chatId, messageId, token, transactions, curr
   }
   
   var item = transactions[currentIndex];
+  var dupMatchNote = (item.duplicate_match && item.duplicate_match.kind === 'cross_border_fee')
+    ? "🔎 <i>Matches " + (item.duplicate_match.intra_batch ? "another item in this batch" : "recorded charge") +
+      ": <b>" + escapeProposalCommentHtml(item.duplicate_match.where) + "</b> — S$" +
+      Number(item.duplicate_match.amount).toFixed(2) + " on " +
+      escapeProposalCommentHtml(item.duplicate_match.date) + " (~1% cross-border fee difference)</i>\n\n"
+    : "";
   var textMessage = "⚠️ <b>Duplicate Intercept (" + currentDupeNumber + " of " + totalDupes + ")</b>\n\n" +
                     "This purchase appears to already exist in your sheet:\n" +
                     "📅 <b>" + escapeProposalCommentHtml(item.date) + "</b> | 💳 <i>" + escapeProposalCommentHtml(item.account) + "</i>\n" +
                     "💸 <b>" + escapeProposalCommentHtml(item.where) + "</b> — S$" + Number(item.amount).toFixed(2) + "\n" +
                     "🏷️ Category: " + escapeProposalCommentHtml(item.category) + "\n\n" +
+                    dupMatchNote +
                     "Is this a legitimate separate purchase?";
                     
   var buttons = [

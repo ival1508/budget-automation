@@ -345,6 +345,130 @@ function generateFuzzyDedupeKeys(date, account, amount, where) {
   return keys;
 }
 
+/**
+ * Parses a transaction date into UTC midnight milliseconds for calendar-day deltas.
+ * Rejects malformed or rollover calendar dates (e.g. 31.02.2026).
+ *
+ * @param {string|Date} dateVal - Date string or Date object.
+ * @return {number|null} UTC midnight epoch ms, or null if invalid.
+ */
+function parseNormalizedDateUtcMs(dateVal) {
+  const norm = normalizeDateString(dateVal);
+  const match = norm && norm.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+  if (!match) return null;
+  const day = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const year = parseInt(match[3], 10);
+  const ms = Date.UTC(year, month - 1, day);
+  const check = new Date(ms);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * Returns true when a transaction type represents an inflow/credit rather than spend.
+ *
+ * @param {string} typeStr - Transaction type string.
+ * @return {boolean}
+ */
+function isInflowTransactionType(typeStr) {
+  const trimmed = String(typeStr || '').trim();
+  return trimmed === TRANSACTION_TYPES.INCOME ||
+    trimmed === TRANSACTION_TYPES.INCOME_BONUS ||
+    trimmed === TRANSACTION_TYPES.INCOME_EASY ||
+    trimmed === TRANSACTION_TYPES.RECEIVED;
+}
+
+/**
+ * Resolves a transaction's positive SGD comparison amount.
+ * Non-SGD rows without a computed SGD amount return 0 so raw foreign values are never compared to SGD.
+ *
+ * @param {Object} txn - Transaction record.
+ * @return {number} Positive SGD amount, or 0 if unavailable.
+ */
+function resolveSgdComparisonAmount(txn) {
+  if (!txn || typeof txn !== 'object') return 0;
+  const currency = String(txn.currency || 'SGD').trim().toUpperCase();
+  let raw;
+  if (currency && currency !== 'SGD') {
+    raw = txn.amount_sgd;
+  } else {
+    raw = (txn.amount_sgd !== undefined && txn.amount_sgd !== null && txn.amount_sgd !== '')
+      ? txn.amount_sgd
+      : txn.amount;
+  }
+  const num = Math.abs(Number(raw));
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+/**
+ * Detects likely duplicate overseas-SGD card charges where the pre-fee authorization/invoice
+ * and the settled bank posting differ by DBS's ~1% cross-border SGD processing fee
+ * (e.g. OpenAI S$30.00 vs S$30.30, Apple.com S$1.48 vs S$1.49, Spotify S$11.98 vs S$12.10)
+ * on the same account and merchant within ±1 calendar day.
+ *
+ * Exact same-amount charges are intentionally excluded here so legitimate consecutive-day
+ * repeat purchases (daily coffee, transit) are not falsely flagged.
+ *
+ * @param {Object} candidate - Incoming transaction object.
+ * @param {Object} existing - Existing sheet or earlier intra-batch transaction record.
+ * @return {boolean} True if the pair matches the ±1 day, ~1% cross-border fee duplicate rule.
+ */
+function isCrossBorderFeeDuplicateMatch(candidate, existing) {
+  if (!candidate || !existing) return false;
+
+  const candWhere = compactWhere(candidate.where);
+  const existWhere = compactWhere(existing.where);
+  if (!candWhere || candWhere !== existWhere) return false;
+
+  const candAccount = String(candidate.account || DEFAULT_ACCOUNT).toLowerCase().trim();
+  const existAccount = String(existing.account || DEFAULT_ACCOUNT).toLowerCase().trim();
+  if (!candAccount || candAccount !== existAccount) return false;
+
+  if (candidate.type && existing.type &&
+      isInflowTransactionType(candidate.type) !== isInflowTransactionType(existing.type)) {
+    return false;
+  }
+
+  const candDateMs = parseNormalizedDateUtcMs(candidate.date);
+  const existDateMs = parseNormalizedDateUtcMs(existing.date);
+  if (candDateMs === null || existDateMs === null) return false;
+  if (Math.abs(candDateMs - existDateMs) > 86400000) return false;
+
+  const a = resolveSgdComparisonAmount(candidate);
+  const b = resolveSgdComparisonAmount(existing);
+  if (a <= 0 || b <= 0) return false;
+  if (Math.abs(a - b) < 0.005) return false;
+
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  const expectedWithFee = lo * 1.01;
+  const delta = Math.abs(hi - expectedWithFee);
+
+  // Any cent-rounded 1% fee (floor/round/ceil) is strictly within < $0.01 of lo * 1.01;
+  // for larger charges allow a ±0.25% band around 1% (0.75%–1.25% total difference).
+  return delta < 0.01 - 1e-9 || delta <= lo * 0.0025 + 1e-9;
+}
+
+/**
+ * Finds the most recent matching cross-border ~1% fee duplicate from a candidate bucket.
+ *
+ * @param {Object} candidate - Incoming transaction object.
+ * @param {Array<Object>} existingRows - Existing or earlier batch records for the same merchant.
+ * @return {Object|null} Matching record, or null if none match.
+ */
+function findCrossBorderFeeDuplicate(candidate, existingRows) {
+  if (!candidate || !Array.isArray(existingRows) || existingRows.length === 0) return null;
+  for (let i = existingRows.length - 1; i >= 0; i--) {
+    if (isCrossBorderFeeDuplicateMatch(candidate, existingRows[i])) {
+      return existingRows[i];
+    }
+  }
+  return null;
+}
+
 /** User-confirmed DBS SGD identities (feedback dated 3 October 2026).
  * Opaque gateway/credit references are transaction-specific, never global aliases.
  * Match only this row's descriptors; the account header is not a counterparty.
