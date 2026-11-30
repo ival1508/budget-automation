@@ -701,5 +701,170 @@ module.exports = test => {
     );
     assert.equal(chk.getRange('D6').getFormula(), '=IF(H6="";"";INDEX(Assets_details!$F:$F;H6))');
   });
+
+  test('Step 3: Multi-screenshot /check-in Telegram album captures negative withdrawals, orders flows ascending, merges EOM balance card in-place, and commits atomically', c => {
+    const cacheMap = new Map();
+    c.CacheService = {
+      getScriptCache: () => ({
+        get: k => cacheMap.get(k) || null,
+        put: (k, v) => { cacheMap.set(k, String(v)); },
+        remove: k => { cacheMap.delete(k); }
+      })
+    };
+    const fakeLock = { hasLock: () => false, tryLock: () => true, waitLock: () => {}, releaseLock: () => {} };
+    c.LockService = { getScriptLock: () => fakeLock, getUserLock: () => fakeLock };
+    c.HtmlService = { createHtmlOutput: s => ({ getContent: () => s }) };
+    c.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: k => ({
+          WEBHOOK_SECRET: 'sec-test',
+          AUTHORIZED_CHAT_IDS: '96069960',
+          TELEGRAM_BOT_TOKEN: 'bot-test',
+          GEMINI_API_KEY: 'gem-test'
+        }[k] || ''),
+        setProperty: () => {}
+      }),
+      getUserProperties: () => ({ getProperty: () => null, setProperty: () => {} })
+    };
+
+    const accounts = [
+      ['Order', 'Account ID', 'Asset', 'Active', 'Method', 'Input currency', 'Tracked scope', 'Price symbol', 'FX pair', 'Previous units or basis'],
+      [1, 'cpf_v', 'CPF - V', true, 'Manual balance', 'SGD', 'OA + SA + MA total SGD balances', '', '', '']
+    ];
+    const details = [
+      ['Date', 'Asset', 'Тип', 'Сумма', 'Before', 'After', 'Return', 'Price', 'Delta', 'Units', 'Notes', 'Key'],
+      ['=IF(TODAY()<DATE(2026;11;1);"";MIN(TODAY();DATE(2026;11;30)))', 'CPF - V', 'Value check-in', 0, 43741.75, 43741.75, '', '', '', '', 'DRAFT', '2026-11|cpf_v']
+    ];
+    const checkinsValues = [
+      ['Month', 'Asset', 'Status', 'Confirmed SGD', 'As-of', 'Evidence', 'Draft', 'Row', 'Key', 'Curr', 'N', 'FX', 'FXD', 'Q', 'QD', 'Units', 'Cash', 'Scope', 'Cap', 'Lock', 'Flows', 'Notes', 'Expected'],
+      [46356, 'CPF - V', 'Pending', '', '', '', 43741.75, 2, '2026-11|cpf_v', 'SGD', '', '', '', '', '', '', '', 'OA+SA+MA', '', '', 'Pending', '', 1]
+    ];
+    const checkinsFormulas = checkinsValues.map((r, i) => {
+      const f = Array(23).fill('');
+      if (i >= 1) f[7] = `=IFERROR(MATCH(I${i + 1};Assets_details!$L:$L;0);"")`;
+      return f;
+    });
+    const wb = makeWorkbook({
+      Summary: buildPromotedSummarySpec(),
+      Asset_checkin_accounts: accounts,
+      Assets_details: details,
+      Asset_checkins: { values: checkinsValues, formulas: checkinsFormulas }
+    }, 'wb-cpf-album');
+    c.SpreadsheetApp.getActiveSpreadsheet = () => wb;
+
+    // Ensure transaction pipeline is NEVER invoked for either album screenshot!
+    c.extractTransactions = () => { throw new Error('Check-in album photo leaked into extractTransactions!'); };
+    c.getTelegramFilePath = fileId => 'photos/' + fileId + '.jpg';
+    c.fetchTelegramFileAsBase64 = filePath => ({ mimeType: 'image/png', data: filePath });
+
+    // Gemini mock: photo 1 returns newest-first flows including NEGATIVE -2000; photo 2 returns summed OA+SA+MA balance
+    const geminiCalls = [];
+    c.callGeminiApiWithRetry = payload => {
+      const parts = payload.contents[0].parts;
+      const imgData = parts.find(p => p.inlineData).inlineData.data;
+      const hintText = parts.filter(p => p.text).map(p => p.text).join('\n');
+      geminiCalls.push({ imgData, hasHint: /cpf_v/.test(hintText) });
+      if (imgData === 'photos/cpf_txns.jpg') {
+        return {
+          text: JSON.stringify({
+            entries: [
+              { id: 'cpf_v', action: 'Deposit', value: 2960, currency: 'SGD', is_units: false, as_of: '2026-11-02', note: 'Google Oct contribution' },
+              { id: 'cpf_v', action: 'Withdrawal', value: -2000, currency: 'SGD', is_units: false, as_of: '2026-11-01', note: 'HDB/residential housing' }
+            ]
+          })
+        };
+      }
+      return {
+        text: JSON.stringify({
+          entries: [
+            { id: 'cpf_v', action: 'Value check-in', value: 44701.75, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'OA 11487.62 + SA 19776.81 + MA 13437.32' }
+          ]
+        })
+      };
+    };
+
+    const sent = [];
+    const edited = [];
+    const answered = [];
+    c.sendTelegramMessage = (html, chatId, opts) => {
+      sent.push({ html, chatId, opts });
+      return [{ message_id: 7001 }];
+    };
+    c.editTelegramMessage = (chatId, msgId, html, markup) => {
+      edited.push({ chatId, msgId, html, markup });
+      return { ok: true };
+    };
+    c.answerCallbackQuery = (qid, text) => { answered.push({ qid, text }); };
+
+    // 1. Photo #1 of Telegram album arrives with caption `/check-in cpf_v` (with hyphen!)
+    c.doPost({
+      parameter: { secret: 'sec-test' },
+      postData: {
+        contents: JSON.stringify({
+          update_id: 9101,
+          message: {
+            message_id: 501,
+            chat: { id: 96069960 },
+            media_group_id: 'cpf-album-1',
+            caption: '/check-in cpf_v',
+            photo: [{ file_id: 'cpf_txns' }]
+          }
+        })
+      }
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(edited.length, 0);
+    assert.match(sent[0].html, /-S\$2,000\.00.*2026-11-01/);
+    assert.match(sent[0].html, /\+S\$2,960\.00.*2026-11-02/);
+    // Chronological order: 01 Nov must appear BEFORE 02 Nov in rendered proposal!
+    assert.ok(sent[0].html.indexOf('2026-11-01') < sent[0].html.indexOf('2026-11-02'));
+    const token = sent[0].opts.reply_markup.inline_keyboard[0][0].callback_data.split(':')[1];
+
+    // 2. Photo #2 of the SAME Telegram album arrives with NO caption
+    c.doPost({
+      parameter: { secret: 'sec-test' },
+      postData: {
+        contents: JSON.stringify({
+          update_id: 9102,
+          message: {
+            message_id: 502,
+            chat: { id: 96069960 },
+            media_group_id: 'cpf-album-1',
+            photo: [{ file_id: 'cpf_balances' }]
+          }
+        })
+      }
+    });
+    // Both photos got `cpf_v` hint, no second message was posted, and card 7001 was edited in-place with all 3 items!
+    assert.equal(geminiCalls.length, 2);
+    assert.ok(geminiCalls.every(call => call.hasHint));
+    assert.equal(sent.length, 1);
+    assert.equal(edited.length, 1);
+    assert.equal(edited[0].msgId, 7001);
+    assert.match(edited[0].html, /2026-11-01/);
+    assert.match(edited[0].html, /2026-11-02/);
+    assert.match(edited[0].html, /S\$44,701\.75/);
+    assert.equal(edited[0].markup.inline_keyboard[0][0].text, '✅ Record 2 & Lock 1');
+    assert.equal(edited[0].markup.inline_keyboard[0][0].callback_data, 'checkin_confirm:' + token);
+
+    // 3. Tap confirm button -> inserts 01 Nov Withdrawal, then 02 Nov Deposit, then locks 2026-11|cpf_v at 44,701.75!
+    const ok = c.handleCheckinCallbackQuery('checkin_confirm', token, 'q-1', 96069960, 7001);
+    assert.equal(ok, true);
+    const det = wb.getSheetByName('Assets_details');
+    const chk = wb.getSheetByName('Asset_checkins');
+    assert.equal(det.getRange('C2').getValue(), 'Withdrawal');
+    assert.equal(det.getRange('D2').getValue(), 2000);
+    assert.equal(det.getRange('L2').getValue(), 'flow|2026-11-01|cpf_v|withdrawal|2000');
+    assert.equal(det.getRange('C3').getValue(), 'Deposit');
+    assert.equal(det.getRange('D3').getValue(), 2960);
+    assert.equal(det.getRange('L3').getValue(), 'flow|2026-11-02|cpf_v|deposit|2960');
+    assert.equal(det.getRange('C4').getValue(), 'Value check-in');
+    assert.equal(det.getRange('E4').getValue(), 44701.75);
+    assert.equal(det.getRange('L4').getValue(), '2026-11|cpf_v');
+    assert.equal(chk.getRange('C2').getValue(), 'Locked');
+    assert.equal(chk.getRange('D2').getValue(), 44701.75);
+    assert.match(edited[1].html, /Recorded 2 Flows &amp; Locked 1 Check-in/);
+  });
 };
+
 

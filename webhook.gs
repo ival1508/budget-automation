@@ -194,7 +194,7 @@ function doPost(e) {
           }
           return HtmlService.createHtmlOutput('OK');
         }
-        const checkinCmd = /^\/checkin(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(textTrimmed);
+        const checkinCmd = /^\/check-?in(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(textTrimmed);
         if (checkinCmd) {
           if (typeof handleTelegramCheckinInput === 'function') {
             handleTelegramCheckinInput({ chatId: chatId, textArgs: (checkinCmd[1] || '').trim() });
@@ -288,9 +288,20 @@ function doPost(e) {
 
       const hasPhotoMedia = Boolean((Array.isArray(message.photo) && message.photo.length > 0) || isImageDoc);
       const rawCaption = !message.text && message.caption ? String(message.caption) : '';
-      // Intercept photo/screenshot uploads explicitly captioned with /checkin
-      const checkinCaptionMatch = hasPhotoMedia ? /^\/checkin(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(rawCaption.trim()) : null;
-      if (checkinCaptionMatch && typeof handleTelegramCheckinInput === 'function') {
+      // Intercept photo/screenshot uploads captioned with /checkin (or /check-in) AND sibling photos in the same Telegram album.
+      const checkinCaptionMatch = hasPhotoMedia ? /^\/check-?in(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(rawCaption.trim()) : null;
+      const inheritedCheckinGroup = (!checkinCaptionMatch && hasPhotoMedia && !rawCaption.trim() && message.media_group_id &&
+        typeof resolveCheckinMediaGroup_ === 'function')
+        ? resolveCheckinMediaGroup_(message.media_group_id, chatId)
+        : null;
+      if ((checkinCaptionMatch || inheritedCheckinGroup) && typeof handleTelegramCheckinInput === 'function') {
+        const checkinTextArgs = checkinCaptionMatch
+          ? (checkinCaptionMatch[1] || '').trim()
+          : String((inheritedCheckinGroup && inheritedCheckinGroup.textArgs) || '').trim();
+        if (checkinCaptionMatch && message.media_group_id && typeof rememberCheckinMediaGroup_ === 'function') {
+          // Record immediately before network downloads/LLM extraction so sibling album photos route here too.
+          rememberCheckinMediaGroup_(message.media_group_id, chatId, checkinTextArgs);
+        }
         const mediaInputs = [];
         if (Array.isArray(message.photo) && message.photo.length > 0) {
           const largestPhoto = message.photo[message.photo.length - 1];
@@ -302,8 +313,9 @@ function doPost(e) {
         }
         handleTelegramCheckinInput({
           chatId: chatId,
-          textArgs: (checkinCaptionMatch[1] || '').trim(),
-          mediaInputs: mediaInputs
+          textArgs: checkinTextArgs,
+          mediaInputs: mediaInputs,
+          mediaGroupId: message.media_group_id || null
         });
         return HtmlService.createHtmlOutput('OK');
       }
