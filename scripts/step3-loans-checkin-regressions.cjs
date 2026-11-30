@@ -755,7 +755,7 @@ module.exports = test => {
     // Ensure transaction pipeline is NEVER invoked for either album screenshot!
     c.extractTransactions = () => { throw new Error('Check-in album photo leaked into extractTransactions!'); };
     c.getTelegramFilePath = fileId => 'photos/' + fileId + '.jpg';
-    c.fetchTelegramFileAsBase64 = filePath => ({ mimeType: 'image/png', data: filePath });
+    c.fetchTelegramFileAsBase64 = filePath => ({ inlineData: { mimeType: 'image/png', data: filePath } });
 
     // Gemini mock: photo 1 returns newest-first flows including NEGATIVE -2000; photo 2 returns summed OA+SA+MA balance
     const geminiCalls = [];
@@ -865,6 +865,104 @@ module.exports = test => {
     assert.equal(chk.getRange('D2').getValue(), 44701.75);
     assert.match(edited[1].html, /Recorded 2 Flows &amp; Locked 1 Check-in/);
   });
+
+  test('Step 3: Screenshot check-in forwards inlineData images, honors caption hints (Endowus V), and excludes Private Credit on StashAway V', c => {
+    const cacheMap = new Map();
+    c.CacheService = {
+      getScriptCache: () => ({
+        get: k => cacheMap.get(k) || null,
+        put: (k, v) => { cacheMap.set(k, String(v)); },
+        remove: k => { cacheMap.delete(k); }
+      })
+    };
+    const fakeLock = { hasLock: () => false, tryLock: () => true, waitLock: () => {}, releaseLock: () => {} };
+    c.LockService = { getScriptLock: () => fakeLock, getUserLock: () => fakeLock };
+    c.PropertiesService = {
+      getScriptProperties: () => ({ getProperty: k => (k === 'GEMINI_API_KEY' ? 'test-key' : '') })
+    };
+
+    const accounts = [
+      ['Order', 'Account ID', 'Asset', 'Active', 'Method', 'Input currency', 'Tracked scope', 'Price symbol', 'FX pair', 'Previous units or basis'],
+      [1, 'endowus_v', 'Endowus V', true, 'Manual balance', 'SGD', 'Latest investment value across All funding sources, displayed in SGD', '', '', ''],
+      [2, 'stashaway_v', 'StashAway V', true, 'Manual balance', 'SGD', "Sum ONLY General Investing + Healthcare Innovation + SRS 2025 in SGD; EXCLUDE Private Credit (Dad's funds)", '', '', '']
+    ];
+    const details = [
+      ['Date', 'Asset', 'Тип', 'Сумма', 'Before', 'After', 'Return', 'Price', 'Delta', 'Units', 'Notes', 'Key'],
+      [46356, 'Endowus V', 'Value check-in', 0, 53796.80, 53796.80, '', '', '', '', 'DRAFT', '2026-11|endowus_v'],
+      [46356, 'StashAway V', 'Value check-in', 0, 285992.30, 285992.30, '', '', '', '', 'DRAFT', '2026-11|stashaway_v']
+    ];
+    const checkinsValues = [
+      ['Month', 'Asset', 'Status', 'Confirmed SGD', 'As-of', 'Evidence', 'Draft', 'Row', 'Key', 'Curr', 'N', 'FX', 'FXD', 'Q', 'QD', 'Units', 'Cash', 'Scope', 'Cap', 'Lock', 'Flows', 'Notes', 'Expected'],
+      [46356, 'Endowus V', 'Pending', '', '', '', 53796.80, 2, '2026-11|endowus_v', 'SGD', '', '', '', '', '', '', '', 'Endowus V', '', '', 'Pending', '', 2],
+      [46356, 'StashAway V', 'Pending', '', '', '', 285992.30, 3, '2026-11|stashaway_v', 'SGD', '', '', '', '', '', '', '', 'StashAway V', '', '', 'Pending', '', 2]
+    ];
+    const checkinsFormulas = checkinsValues.map((r, i) => {
+      const f = Array(23).fill('');
+      if (i >= 1) f[7] = `=IFERROR(MATCH(I${i + 1};Assets_details!$L:$L;0);"")`;
+      return f;
+    });
+    const wb = makeWorkbook({
+      Summary: buildPromotedSummarySpec(),
+      Asset_checkin_accounts: accounts,
+      Assets_details: details,
+      Asset_checkins: { values: checkinsValues, formulas: checkinsFormulas }
+    }, 'wb-endowus-stash');
+
+    // 1. Endowus V screenshot wrapped in { inlineData } (as returned by fetchTelegramFileAsBase64) + caption hint `endowus_v`.
+    // Even if Gemini returns vague id "endowus", explicit caption hint resolves it to endowus_v!
+    let capturedParts = null;
+    c.callGeminiApiWithRetry = payload => {
+      capturedParts = payload.contents[0].parts;
+      return {
+        text: JSON.stringify({
+          entries: [{ id: 'endowus', action: 'Value check-in', value: 51897.34, currency: 'SGD', is_units: false, as_of: '2026-11-30', note: 'Endowus latest investment value' }]
+        })
+      };
+    };
+    const endProp = c.prepareTelegramCheckinProposal({
+      ss: wb,
+      asOf: new Date('2026-11-30T10:18:00Z'),
+      textArgs: 'endowus_v',
+      mediaInputs: [{ inlineData: { mimeType: 'image/jpeg', data: 'ENDOWUS_B64' } }]
+    });
+    assert.ok(capturedParts.some(p => p.inlineData && p.inlineData.data === 'ENDOWUS_B64'), 'inlineData image must be sent to Gemini');
+    assert.equal(endProp.status, 'ready');
+    assert.equal(endProp.proposal.entries[0].id, 'endowus_v');
+    assert.equal(endProp.proposal.entries[0].sgd_value, 51897.34);
+
+    // 2. StashAway V screenshot with NO caption hint; even if Gemini includes Private Credit in components & top header total,
+    // deterministic filter strips Private Credit and sums ONLY General Investing + Healthcare Innovation + SRS 2025!
+    c.callGeminiApiWithRetry = () => ({
+      text: JSON.stringify({
+        entries: [{
+          id: 'stashaway_v',
+          action: 'Value check-in',
+          value: 390270.78,
+          currency: 'SGD',
+          is_units: false,
+          as_of: '2026-11-30',
+          components: [
+            { label: 'General Investing', value: 242949.64 },
+            { label: 'Healthcare Innovation', value: 33938.04 },
+            { label: 'SRS 2025', value: 2417.28 },
+            { label: 'Private Credit', value: 110965.82 }
+          ],
+          note: 'StashAway portfolios'
+        }]
+      })
+    });
+    const saProp = c.prepareTelegramCheckinProposal({
+      ss: wb,
+      asOf: new Date('2026-11-30T10:22:00Z'),
+      textArgs: '',
+      mediaInputs: [{ inlineData: { mimeType: 'image/jpeg', data: 'STASHAWAY_B64' } }]
+    });
+    assert.equal(saProp.status, 'ready');
+    assert.equal(saProp.proposal.entries[0].id, 'stashaway_v');
+    assert.equal(saProp.proposal.entries[0].sgd_value, 279304.96);
+    assert.match(saProp.proposal.entries[0].note, /General Investing 242949\.64 \+ Healthcare Innovation 33938\.04 \+ SRS 2025 2417\.28 \(excl\. Private Credit\)/);
+  });
 };
+
 
 
