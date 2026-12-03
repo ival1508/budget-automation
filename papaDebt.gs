@@ -106,9 +106,23 @@ function fetchMonthlyMoneyMarketRates(optFetch) {
     { key: 'SGD', url: PAPA_DEBT_CONFIG.ENDPOINTS.SGD_SORA, parse: parseMasSoraRate, label: 'MAS 1M SORA' }
   ];
 
-  specs.forEach(spec => {
+  let parallelResponses = null;
+  if (typeof optFetch !== 'function' && typeof UrlFetchApp !== 'undefined' && UrlFetchApp &&
+      typeof UrlFetchApp.fetchAll === 'function') {
     try {
-      const resp = doFetch(spec.url);
+      parallelResponses = UrlFetchApp.fetchAll(specs.map(spec => ({
+        url: spec.url,
+        muteHttpExceptions: true,
+        followRedirects: true
+      })));
+    } catch (_) {
+      parallelResponses = null;
+    }
+  }
+
+  specs.forEach((spec, idx) => {
+    try {
+      const resp = parallelResponses ? parallelResponses[idx] : doFetch(spec.url);
       const code = resp && typeof resp.getResponseCode === 'function' ? resp.getResponseCode() : 0;
       if (code !== 200) {
         result.errors[spec.key] = `HTTP ${code}`;

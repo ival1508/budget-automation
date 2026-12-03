@@ -16,7 +16,9 @@
  * @return {Array<Object>} Accepted delivery receipts.
  */
 function sendTelegramMessage(htmlText, targetChatId, optOptions) {
-  const token = PropertiesService.getScriptProperties().getProperty("TELEGRAM_BOT_TOKEN");
+  const token = typeof getMemoizedScriptProperty === 'function'
+    ? getMemoizedScriptProperty("TELEGRAM_BOT_TOKEN")
+    : PropertiesService.getScriptProperties().getProperty("TELEGRAM_BOT_TOKEN");
   if (!token) {
     throw new Error('TELEGRAM_BOT_TOKEN missing in Script Properties.');
   }
@@ -233,7 +235,7 @@ function generateDailyTransactionsRecap(optSs, optDate) {
   const todaysTxns = typeof getTodaysTransactions === 'function' ? getTodaysTransactions(ss, reportDate) : [];
   const pacing = typeof getDailyPacing === 'function' ? getDailyPacing(reportDate, ss) : { error: 'unavailable' };
 
-  const todaySpend = typeof getTodaySpend === 'function' 
+  const todaySpend = (typeof getTodaySpend === 'function' && getTodaySpend._isBuiltIn !== true)
     ? getTodaySpend(reportDate, ss)
     : todaysTxns.reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
@@ -388,6 +390,13 @@ function runMonthEndJobs(reportDate, optSs, optSlot) {
  * Fast early-exit prevents unnecessary quota and execution usage.
  */
 function dispatch() {
+  if (typeof withRequestMemo === 'function') {
+    return withRequestMemo(() => _dispatchInner());
+  }
+  return _dispatchInner();
+}
+
+function _dispatchInner() {
   const now = new Date();
   if (typeof runScheduledMonthCreation === 'function') {
     try { runScheduledMonthCreation(now); }

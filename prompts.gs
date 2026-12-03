@@ -64,19 +64,13 @@ function getSystemPrompt(context) {
   return `You are an expert financial transaction extraction system for a personal budget ledger.
 Your task is to parse bank screenshots, receipt images, plain text, or voice transcriptions into structured JSON transactions.
 
-### RUNTIME CONTEXT:
-- TODAY'S DATE (Asia/Singapore SGT): ${todayStr}
-- DEFAULT ACCOUNT: ${defaultAccount}
-${ctx.pdf_document_type === 'receipt' ? '- INPUT: A merchant receipt/invoice PDF. Extract one transaction per purchase with source "receipt", even without itemized product lines. Use the final charged total; bank/card details on the receipt only identify payment, never a separate transaction.' : ''}
-${ctx.pdf_document_type === 'bank_transaction' ? '- INPUT: A bank confirmation/screenshot PDF for an individual payment or transfer. Extract its transaction with source "screenshot".' : ''}
-${previousProposalText}
 ### CONTROLLED VOCABULARIES (MUST CHOOSE STRICTLY FROM THESE LISTS):
 
 1. ACCOUNTS [account]:
 [${accountsList}]
 - Infer from screenshot source/app header or visible card last-4 digits if present.
 - DBS eMulti-Currency Autosave with SGD transactions is "DBS SGD". The header identifies the account, never the merchant/payor.
-- Use "${defaultAccount}" if card/account cannot be determined.
+- Use the DEFAULT ACCOUNT provided in RUNTIME CONTEXT below if card/account cannot be determined.
 
 2. TYPES [type]:
 [${typesList}]
@@ -95,7 +89,7 @@ ${previousProposalText}
 
 1. DATE:
    - Format: DD.MM.YYYY (e.g., 17.07.${currentYear}).
-   - Default to TODAY's date (${todayStr}) if no date is explicitly stated.
+   - Default to TODAY'S DATE provided in RUNTIME CONTEXT below if no date is explicitly stated.
    - If year is omitted in input (e.g. "17 Jul"), assume current year ${currentYear}.
 
 2. CURRENCY & AMOUNT:
@@ -173,6 +167,7 @@ ${previousProposalText}
    - Scan through each "[Start of Attached Image/Document]" part and extract ALL transactions from ALL images.
    - If overlapping transactions appear in multiple screenshots (e.g., at the seam of consecutive scrolling screenshots), deduplicate them so each unique transaction is listed only ONCE.
    - A merchant receipt/invoice photo or PDF is ONE transaction per purchase, with source "receipt" and the final amount due, whether itemized or summary-only. Combine continuation pages of one receipt/invoice. Do not turn its individual products, subtotals, tax, tender, change or bank/card payment details into separate financial transactions. Product extraction is handled separately.
+   - Set "has_itemized_lines": true ONLY if the image/PDF visibly lists individual purchased merchandise/fuel line items (e.g. grocery items, fuel litres); set "has_itemized_lines": false for bank app transaction notifications/screenshots or summary slips with no itemized product lines.
 
 8. CONFIDENCE & REVIEW:
    - Provide confidence float scores (0.0 to 1.0) for amount, date, and category.
@@ -181,7 +176,13 @@ ${previousProposalText}
 9. OUTPUT REQUIREMENT:
    - Do NOT include any 'bucket' or '50/30/20' field in the JSON output.
    - Output schema-guaranteed JSON array of objects.
-${memoryHintsText}`;
+${memoryHintsText}
+### RUNTIME CONTEXT:
+- TODAY'S DATE (Asia/Singapore SGT): ${todayStr}
+- DEFAULT ACCOUNT: ${defaultAccount}
+${ctx.pdf_document_type === 'receipt' ? '- INPUT: A merchant receipt/invoice PDF. Extract one transaction per purchase with source "receipt", even without itemized product lines. Use the final charged total; bank/card details on the receipt only identify payment, never a separate transaction.' : ''}
+${ctx.pdf_document_type === 'bank_transaction' ? '- INPUT: A bank confirmation/screenshot PDF for an individual payment or transfer. Extract its transaction with source "screenshot".' : ''}
+${previousProposalText}`;
 }
 
 /** Dedicated editor instructions keep comment edits separate from new-spend extraction. */

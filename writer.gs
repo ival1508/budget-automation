@@ -43,19 +43,64 @@ function transactionBucketFormula(rowNumber) {
   return `=IF(H${row}="";"";IFNA(VLOOKUP(H${row};'-'!$B:$C;2;FALSE);"UNKNOWN"))`;
 }
 
-/** Find the latest real F/G formulas independently, skipping blanks and opening seeds. */
+const TX_DEDUPE_CACHE_PREFIX = 'tx_dedupe_idx_v1_';
+const TX_DEDUPE_CACHE_TTL_SECONDS = 300;
+const TX_DEDUPE_CACHE_MAX_UTF8_BYTES = 90000;
+
+function _writerCacheSsId(spreadsheet) {
+  if (typeof resolveCacheSpreadsheetId === 'function') return resolveCacheSpreadsheetId(spreadsheet);
+  if (!spreadsheet || typeof spreadsheet.getId !== 'function') return '';
+  try { return String(spreadsheet.getId() || '').trim(); } catch (_) { return ''; }
+}
+
+function _writerUtf8Bytes(str) {
+  if (typeof utf8ByteLength === 'function') return utf8ByteLength(str);
+  const text = String(str || '');
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) { bytes += 4; i++; }
+      else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function invalidateTransactionsDedupeCache(optSs) {
+  try {
+    const ss = optSs || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
+    const ssId = _writerCacheSsId(ss);
+    if (!ssId || typeof CacheService === 'undefined' || !CacheService || typeof CacheService.getScriptCache !== 'function') return;
+    CacheService.getScriptCache().remove(TX_DEDUPE_CACHE_PREFIX + ssId);
+  } catch (_) {}
+}
+
+/** Find the latest real F/G formulas independently, reading tail-25 rows first before falling back to earlier rows. */
 function getTransactionBalanceTemplates(sheet) {
   const templates = [null, null];
-  const rowCount = Math.max(0, sheet.getLastRow() - 1);
-  if (!rowCount) return templates;
-  const formulas = sheet.getRange(2, 6, rowCount, 2).getFormulasR1C1();
-  for (let r = formulas.length - 1; r >= 0; r--) {
-    for (let col = 0; col < 2; col++) {
-      if (!templates[col] && formulas[r][col]) {
-        templates[col] = { row: r + 2, formula: formulas[r][col] };
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return templates;
+  const scanRange = (startRow, endRow) => {
+    const height = endRow - startRow + 1;
+    if (height <= 0) return;
+    const formulas = sheet.getRange(startRow, 6, height, 2).getFormulasR1C1();
+    for (let r = formulas.length - 1; r >= 0; r--) {
+      for (let col = 0; col < 2; col++) {
+        if (!templates[col] && formulas[r][col]) {
+          templates[col] = { row: startRow + r, formula: formulas[r][col] };
+        }
       }
+      if (templates[0] && templates[1]) break;
     }
-    if (templates[0] && templates[1]) break;
+  };
+  const tailStart = Math.max(2, lastRow - 24);
+  scanRange(tailStart, lastRow);
+  if ((!templates[0] || !templates[1]) && tailStart > 2) {
+    scanRange(2, tailStart - 1);
   }
   return templates;
 }
@@ -102,7 +147,10 @@ function repairMissingTransactionBalances(ss) {
       if (repair.seed) cell.setValue(0);
       else cell.setFormulaR1C1(repair.formula);
     });
-    if (repairs.length) SpreadsheetApp.flush();
+    if (repairs.length) {
+      SpreadsheetApp.flush();
+      invalidateTransactionsDedupeCache(spreadsheet);
+    }
     const message = `Repaired ${repairs.length} missing Transactions balance cell(s) in F:G.`;
     Logger.log(message);
     if (typeof spreadsheet.toast === 'function') spreadsheet.toast(message, 'Budget', 6);
@@ -159,6 +207,10 @@ function repairTransactionDerivedFormulas(ss) {
       sheet.getRange(2, 5, rowCount, 1).setFormulas(amountFormulas);
       sheet.getRange(2, 11, rowCount, 1).setFormulas(bucketFormulas);
       SpreadsheetApp.flush();
+      invalidateTransactionsDedupeCache(spreadsheet);
+    }
+    if (typeof invalidateCategoryBucketCache === 'function') {
+      invalidateCategoryBucketCache(spreadsheet);
     }
 
     const message = `Repaired Transactions formulas in E and K for ${rowCount} row(s).`;
@@ -187,22 +239,27 @@ function repairTransactionDerivedFormulas(ss) {
  */
 function appendTransactions(transactionsArray, ss, optDryRun) {
   return withBudgetWriteLock(() => {
-    const result = appendTransactionsUnlocked(transactionsArray, ss, optDryRun);
+    const resolvedSs = ss || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
+    const result = appendTransactionsUnlocked(transactionsArray, resolvedSs, optDryRun);
     if (!Array.isArray(transactionsArray) || !transactionsArray.length) return result;
     const dryRun = typeof optDryRun === 'boolean' ? optDryRun : Boolean(SHEET_FACTS.DRY_RUN);
     if (dryRun) return result;
     const afterReceipts = typeof captureReceiptItemsAfterWrite === 'function'
-      ? captureReceiptItemsAfterWrite(transactionsArray || [], result, ss)
+      ? captureReceiptItemsAfterWrite(transactionsArray || [], result, resolvedSs)
       : result;
     const afterTrips = typeof syncTripLedgerAfterWrite === 'function'
-      ? syncTripLedgerAfterWrite(transactionsArray || [], afterReceipts, ss)
+      ? syncTripLedgerAfterWrite(transactionsArray || [], afterReceipts, resolvedSs)
       : afterReceipts;
     const afterSubs = typeof syncSubscriptionsAfterWrite === 'function'
-      ? syncSubscriptionsAfterWrite(transactionsArray || [], afterTrips, ss)
+      ? syncSubscriptionsAfterWrite(transactionsArray || [], afterTrips, resolvedSs)
       : afterTrips;
-    return typeof auditKidsTransactionsAfterWrite === 'function'
+    const finalResult = typeof auditKidsTransactionsAfterWrite === 'function'
       ? auditKidsTransactionsAfterWrite(transactionsArray || [], afterSubs)
       : afterSubs;
+    if (finalResult && Object.prototype.hasOwnProperty.call(finalResult, '_ledgerRawKeyCounts')) {
+      delete finalResult._ledgerRawKeyCounts;
+    }
+    return finalResult;
   });
 }
 
@@ -211,13 +268,15 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
     return { writtenCount: 0, skippedCount: 0, writtenRows: [] };
   }
 
-  const sheet = getTransactionsSheet(ss);
+  const resolvedSs = ss || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
+  const sheet = getTransactionsSheet(resolvedSs);
   const lastRow = sheet.getLastRow();
 
-  // 1. Read existing sheet data to build Dedupe Key set & Seen Accounts set (§6.6, §6.7)
-  const existingDedupeKeys = new Set();
+  // 1. Read existing sheet data to build pure-JS raw Dedupe Key set, receipt parent counts & Seen Accounts set (§6.6, §6.7)
+  const existingDedupeRawKeys = new Set();
   const existingPaymentKeys = new Set();
   const seenAccounts = new Set();
+  const ledgerRawKeyCounts = new Map();
 
   if (lastRow >= 2) {
     // Read through Notes so explicit other-bank payment destinations stay scoped.
@@ -229,6 +288,9 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
       const accountStr = String(row[1] || '').trim();
       const amountNum = Number(row[3]) || 0;
       const whereStr = String(row[8] || '').trim();
+      const rawKey = buildDedupeRawKey(dateStr, accountStr, amountNum, whereStr);
+      ledgerRawKeyCounts.set(rawKey, (ledgerRawKeyCounts.get(rawKey) || 0) + 1);
+
       const paymentKey = dbsCreditCardPaymentKey({ date: dateStr, account: accountStr,
         amount: amountNum, category: row[7], where: whereStr, notes: row[9] });
       if (paymentKey) existingPaymentKeys.add(paymentKey);
@@ -238,8 +300,7 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
       }
 
       if (dateStr && (amountNum !== 0 || whereStr)) {
-        const key = generateDedupeKey(dateStr, accountStr, amountNum, whereStr);
-        existingDedupeKeys.add(key);
+        existingDedupeRawKeys.add(rawKey);
       }
     }
   }
@@ -248,7 +309,7 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
   const toAppend = [];
   const outcomeByInput = new Map();
   let skippedCount = 0;
-  const categoryBucketMap = typeof getCategoryBucketMap === 'function' ? getCategoryBucketMap(ss) : null;
+  const categoryBucketMap = typeof getCategoryBucketMap === 'function' ? getCategoryBucketMap(resolvedSs) : null;
 
   const entries = prepareDbsCreditCardPaymentEntries(transactionsArray, categoryBucketMap);
   for (const entry of entries) {
@@ -260,10 +321,11 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
     if (txn.reviewed_type === true && !isDbsCreditCardPayment(txn)) enriched.type = txn.type;
 
     const isForced = Array.isArray(enriched.flags) && enriched.flags.indexOf('force_add') !== -1;
+    const itemRawKey = buildDedupeRawKey(enriched.date, enriched.account, enriched.amount, enriched.where);
 
     // Only skip if duplicate AND not explicitly forced by the user
     const paymentKey = dbsCreditCardPaymentKey(enriched);
-    if (!isForced && (existingDedupeKeys.has(enriched.dedupe_key) ||
+    if (!isForced && (existingDedupeRawKeys.has(itemRawKey) ||
         (paymentKey && existingPaymentKeys.has(paymentKey)))) {
       Logger.log(`Skipping duplicate row: ${enriched.where} (${enriched.amount})`);
       skippedCount++;
@@ -272,14 +334,14 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
       outcomeByInput.set(i, 'pending');
       toAppend.push(enriched);
       // Track dedupe key within current batch to prevent intra-batch duplicates
-      existingDedupeKeys.add(enriched.dedupe_key);
+      existingDedupeRawKeys.add(itemRawKey);
       if (paymentKey) existingPaymentKeys.add(paymentKey);
     }
   }
   const rowOutcomes = Array.from(outcomeByInput, ([inputIndex, status]) => ({ inputIndex, status }));
 
   if (toAppend.length === 0) {
-    return { writtenCount: 0, skippedCount: skippedCount, writtenRows: [], rowOutcomes: rowOutcomes };
+    return { writtenCount: 0, skippedCount: skippedCount, writtenRows: [], rowOutcomes: rowOutcomes, _ledgerRawKeyCounts: ledgerRawKeyCounts };
   }
 
   // 3. Prepare 2D Array for Input Columns (§4.1, §6.6)
@@ -288,9 +350,9 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
   const startRow = lastRow + 1;
   const newAccountsInBatch = [];
   const balanceTemplates = getTransactionBalanceTemplates(sheet);
-  const balanceFormula = balanceTemplates[1]
-    ? String(sheet.getRange(balanceTemplates[1].row, 7).getFormula() || '').toUpperCase() : '';
-  const signedCredits = !/ПОЛУЧЕНИЕ ДЕНЕГ|ДОХОД/.test(balanceFormula) && /-\s*[DE]\d/.test(balanceFormula);
+  const r1c1Formula = balanceTemplates[1] ? String(balanceTemplates[1].formula || '').toUpperCase() : '';
+  const signedCredits = !/ПОЛУЧЕНИЕ ДЕНЕГ|ДОХОД/.test(r1c1Formula) &&
+    (/-\s*R(?:\[0\])?C(?:\[-[23]\]|[45])(?![0-9])/.test(r1c1Formula) || /-\s*\$?[DE]\$?\d/.test(r1c1Formula));
 
   for (let i = 0; i < toAppend.length; i++) {
     const txn = toAppend[i];
@@ -369,48 +431,66 @@ function appendTransactionsUnlocked(transactionsArray, ss, optDryRun) {
     sheet.getRange(seedInfo.rowIndex, 6).setValue(0);
   }
 
+  // Update shared ledger raw-key counts with exact written Column D (sgdAmount) values for LineItems persistence
+  for (let i = 0; i < rows2D.length; i++) {
+    const r = rows2D[i];
+    const writtenRawKey = buildDedupeRawKey(formatSheetDate(r[0]), String(r[1] || '').trim(), Number(r[3]) || 0, String(r[8] || '').trim());
+    ledgerRawKeyCounts.set(writtenRawKey, (ledgerRawKeyCounts.get(writtenRawKey) || 0) + 1);
+  }
+
+  invalidateTransactionsDedupeCache(resolvedSs);
+
   return {
     writtenCount: toAppend.length,
     skippedCount: skippedCount,
     writtenRows: toAppend,
     rowOutcomes: rowOutcomes.map(r => ({ ...r, status: r.status === 'pending' ? 'imported' : r.status })),
-    dryRun: false
+    dryRun: false,
+    _ledgerRawKeyCounts: ledgerRawKeyCounts
   };
 }
 
 /**
- * Checks incoming transactions against existing sheet rows and flags any matching dedupe keys
- * with 'possible_duplicate' and 'needs_review: true' before proposal rendering (§6.7).
- * Also flags intra-batch duplicates if the user submitted duplicate items in the same input.
- * 
- * @param {Array<Object>} transactions - Array of enriched transaction objects.
- * @return {Array<Object>} Transactions array with duplicate flags attached.
+ * Loads the recent-1,000-row Transactions dedupe index from a compact columnar CacheService entry
+ * (~45 KB UTF-8 vs ~330 KB pre-expanded) validated against sheet.getLastRow(), or scans the sheet live.
  */
-function flagExistingDuplicates(transactions) {
-  if (!Array.isArray(transactions) || transactions.length === 0) {
-    return transactions;
+function _loadTransactionsDedupeIndex(spreadsheet, sheet, lastRow, bypassCache) {
+  const ssId = _writerCacheSsId(spreadsheet);
+  const canUseCache = Boolean(
+    !bypassCache && ssId &&
+    typeof CacheService !== 'undefined' && CacheService && typeof CacheService.getScriptCache === 'function'
+  );
+  const cacheKey = ssId ? (TX_DEDUPE_CACHE_PREFIX + ssId) : '';
+  let compact = null;
+
+  if (canUseCache) {
+    try {
+      const raw = CacheService.getScriptCache().get(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.lastRow === lastRow && Array.isArray(parsed.accounts) &&
+            Array.isArray(parsed.types) && Array.isArray(parsed.rows)) {
+          compact = parsed;
+        }
+      }
+    } catch (_) {}
   }
 
-  try {
-    const spreadsheet = getActiveBudgetSpreadsheet();
-    if (!spreadsheet) return transactions;
-    const sheet = spreadsheet.getSheetByName('Transactions');
-    if (!sheet) return transactions;
-
-    const lastRow = sheet.getLastRow();
-    if (lastRow <= 1) return transactions;
-
-    // Read full sheet or up to recent 1000 rows
+  if (!compact) {
     const startRow = Math.max(2, lastRow - 1000);
     const numRows = lastRow - startRow + 1;
-
-    // Include category and Notes to identify repayment legs and other-bank bills.
     const existingValues = sheet.getRange(startRow, 1, numRows, 10).getValues();
-    const existingExactKeys = new Set();
-    const existingFuzzyKeys = new Map();
-    const existingByWhere = new Map();
-    const existingPaymentKeys = new Set();
-    const existingReceiptParents = new Set();
+    const accounts = [];
+    const accMap = new Map();
+    const types = [];
+    const typeMap = new Map();
+    const rows = [];
+    const intern = (arr, map, val) => {
+      let idx = map.get(val);
+      if (idx === undefined) { idx = arr.length; arr.push(val); map.set(val, idx); }
+      return idx;
+    };
+    const expenseTypes = [TRANSACTION_TYPES.EXPENSE, TRANSACTION_TYPES.FIXED_EXPENSE.trim()];
 
     for (let i = 0; i < existingValues.length; i++) {
       const row = existingValues[i];
@@ -420,51 +500,134 @@ function flagExistingDuplicates(transactions) {
       const amountNum = Number(row[3]) || 0;
       const amountSgdNum = Number(row[4]) || amountNum;
       const whereStr = String(row[8] || '').trim();
-      if ([TRANSACTION_TYPES.EXPENSE, TRANSACTION_TYPES.FIXED_EXPENSE.trim()].includes(typeStr) && amountNum > 0) {
-        existingReceiptParents.add(generateDedupeKey(dateStr, accountStr, amountNum, ''));
-      }
       const paymentKey = dbsCreditCardPaymentKey({ date: dateStr, account: accountStr,
-        amount: amountNum, category: row[7], where: whereStr, notes: row[9] });
-      if (paymentKey) existingPaymentKeys.add(paymentKey);
+        amount: amountNum, category: row[7], where: whereStr, notes: row[9] }) || '';
+      const isReceiptParent = (expenseTypes.indexOf(typeStr) !== -1 && amountNum > 0) ? 1 : 0;
+      if (!dateStr && !paymentKey && !isReceiptParent) continue;
+      rows.push([
+        dateStr,
+        intern(accounts, accMap, accountStr),
+        intern(types, typeMap, typeStr),
+        amountNum,
+        amountSgdNum,
+        whereStr,
+        paymentKey,
+        isReceiptParent
+      ]);
+    }
+    compact = { lastRow: lastRow, accounts: accounts, types: types, rows: rows };
+    if (canUseCache) {
+      try {
+        const serialized = JSON.stringify(compact);
+        if (_writerUtf8Bytes(serialized) <= TX_DEDUPE_CACHE_MAX_UTF8_BYTES) {
+          CacheService.getScriptCache().put(cacheKey, serialized, TX_DEDUPE_CACHE_TTL_SECONDS);
+        }
+      } catch (_) {}
+    }
+  }
 
-      if (dateStr && (amountNum !== 0 || whereStr)) {
-        const exactKey = generateDedupeKey(dateStr, accountStr, amountNum, whereStr);
-        existingExactKeys.add(exactKey);
+  // Reconstruct ephemeral in-memory lookup structures in pure V8 JS (~2-4ms for 1,000 rows, 0 SHA-256 calls)
+  const existingExactRawKeys = new Set();
+  const existingFuzzyKeys = new Map();
+  const existingByWhere = new Map();
+  const existingPaymentKeys = new Set();
+  const existingReceiptParentRawKeys = new Set();
+  const accounts = compact.accounts;
+  const types = compact.types;
+  const rows = compact.rows;
 
-        const fuzzyKeys = generateFuzzyDedupeKeys(dateStr, accountStr, amountNum, whereStr);
-        fuzzyKeys.forEach(k => {
-          if (!existingFuzzyKeys.has(k)) {
-            existingFuzzyKeys.set(k, { date: dateStr, account: accountStr, amount: amountNum, where: whereStr });
-          }
-        });
+  for (let i = 0; i < rows.length; i++) {
+    const t = rows[i];
+    const dateStr = t[0];
+    const accountStr = accounts[t[1]] || '';
+    const typeStr = types[t[2]] || '';
+    const amountNum = t[3];
+    const amountSgdNum = t[4];
+    const whereStr = t[5];
+    const paymentKey = t[6];
+    const isReceiptParent = t[7] === 1;
 
-        const compWhere = compactWhere(whereStr);
-        if (compWhere && amountSgdNum > 0 && !paymentKey) {
-          if (!existingByWhere.has(compWhere)) existingByWhere.set(compWhere, []);
-          existingByWhere.get(compWhere).push({
-            date: dateStr,
-            account: accountStr,
-            type: typeStr,
-            amount: amountNum,
-            amount_sgd: amountSgdNum,
-            currency: 'SGD',
-            where: whereStr
-          });
+    if (isReceiptParent) {
+      existingReceiptParentRawKeys.add(buildDedupeRawKey(dateStr, accountStr, amountNum, ''));
+    }
+    if (paymentKey) existingPaymentKeys.add(paymentKey);
+
+    if (dateStr && (amountNum !== 0 || whereStr)) {
+      existingExactRawKeys.add(buildDedupeRawKey(dateStr, accountStr, amountNum, whereStr));
+      const fuzzyKeys = generateFuzzyDedupeKeys(dateStr, accountStr, amountNum, whereStr);
+      for (let f = 0; f < fuzzyKeys.length; f++) {
+        if (!existingFuzzyKeys.has(fuzzyKeys[f])) {
+          existingFuzzyKeys.set(fuzzyKeys[f], { date: dateStr, account: accountStr, amount: amountNum, where: whereStr });
         }
       }
+      const compWhere = compactWhere(whereStr);
+      if (compWhere && amountSgdNum > 0 && !paymentKey) {
+        if (!existingByWhere.has(compWhere)) existingByWhere.set(compWhere, []);
+        existingByWhere.get(compWhere).push({
+          date: dateStr,
+          account: accountStr,
+          type: typeStr,
+          amount: amountNum,
+          amount_sgd: amountSgdNum,
+          currency: 'SGD',
+          where: whereStr
+        });
+      }
     }
+  }
+
+  return {
+    existingExactRawKeys,
+    existingFuzzyKeys,
+    existingByWhere,
+    existingPaymentKeys,
+    existingReceiptParentRawKeys
+  };
+}
+
+/**
+ * Checks incoming transactions against existing sheet rows and flags any matching dedupe keys
+ * with 'possible_duplicate' and 'needs_review: true' before proposal rendering (§6.7).
+ * Also flags intra-batch duplicates if the user submitted duplicate items in the same input.
+ * 
+ * @param {Array<Object>} transactions - Array of enriched transaction objects.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} [optSs] - Optional Spreadsheet instance.
+ * @param {Object} [optOptions] - Optional { bypassCache: boolean }.
+ * @return {Array<Object>} Transactions array with duplicate flags attached.
+ */
+function flagExistingDuplicates(transactions, optSs, optOptions) {
+  if (!Array.isArray(transactions) || transactions.length === 0) {
+    return transactions;
+  }
+
+  try {
+    const spreadsheet = getActiveBudgetSpreadsheet(optSs);
+    if (!spreadsheet) return transactions;
+    const sheet = spreadsheet.getSheetByName('Transactions');
+    if (!sheet) return transactions;
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return transactions;
+
+    const bypassCache = Boolean(optOptions && optOptions.bypassCache);
+    const idx = _loadTransactionsDedupeIndex(spreadsheet, sheet, lastRow, bypassCache);
+    const existingExactRawKeys = idx.existingExactRawKeys;
+    const existingFuzzyKeys = idx.existingFuzzyKeys;
+    const existingByWhere = idx.existingByWhere;
+    const existingPaymentKeys = idx.existingPaymentKeys;
+    const existingReceiptParentRawKeys = idx.existingReceiptParentRawKeys;
 
     // Intra-batch sets to catch duplicates in the same batch/message
-    const seenInBatchExact = new Set();
+    const seenInBatchExactRaw = new Set();
     const seenInBatchFuzzy = new Set();
     const seenInBatchByWhere = new Map();
 
     // Check incoming transactions against existing sheet keys & intra-batch duplicates
     for (let j = 0; j < transactions.length; j++) {
       const item = transactions[j];
-      // Always recompute current dedupe key from current fields
-      const itemExactKey = generateDedupeKey(item.date, item.account, item.amount, item.where);
-      item.dedupe_key = itemExactKey;
+      // Always recompute canonical 64-char SHA-256 dedupe_key on the proposal item
+      const itemRawKey = buildDedupeRawKey(item.date, item.account, item.amount, item.where);
+      item.dedupe_key = generateDedupeKey(item.date, item.account, item.amount, item.where);
       const itemFuzzyKeys = generateFuzzyDedupeKeys(item.date, item.account, item.amount, item.where);
       const itemCompWhere = compactWhere(item.where);
       const paymentKey = dbsCreditCardPaymentKey(item);
@@ -479,7 +642,7 @@ function flagExistingDuplicates(transactions) {
         const otherAccount = item.account === 'DBS SGD' ? 'DBS CC SGD' : 'DBS SGD';
         isDuplicate = existingPaymentKeys.has(paymentKey) && existingPaymentKeys.has(
           dbsCreditCardPaymentKey({ ...item, account: otherAccount }));
-      } else if (existingExactKeys.has(itemExactKey)) {
+      } else if (existingExactRawKeys.has(itemRawKey)) {
         isDuplicate = true;
       } else {
         for (let k = 0; k < itemFuzzyKeys.length; k++) {
@@ -507,11 +670,11 @@ function flagExistingDuplicates(transactions) {
       // purchase. A duplicate within this upload has no recorded parent yet.
       const receiptAmount = Number((item.currency || 'SGD') === 'SGD' ? item.amount : item.amount_sgd);
       item.receipt_existing_purchase = Boolean(item.receipt_capture && isDuplicate &&
-        existingReceiptParents.has(generateDedupeKey(item.date, item.account, receiptAmount, '')));
+        existingReceiptParentRawKeys.has(buildDedupeRawKey(item.date, item.account, receiptAmount, '')));
 
       // 2. Check for intra-batch duplicate (same message / receipt)
       if (!isDuplicate) {
-        if (seenInBatchExact.has(itemExactKey)) {
+        if (seenInBatchExactRaw.has(itemRawKey)) {
           isDuplicate = true;
         } else {
           for (let k = 0; k < itemFuzzyKeys.length; k++) {
@@ -538,7 +701,7 @@ function flagExistingDuplicates(transactions) {
       }
 
       // Record in batch trackers
-      seenInBatchExact.add(itemExactKey);
+      seenInBatchExactRaw.add(itemRawKey);
       itemFuzzyKeys.forEach(k => seenInBatchFuzzy.add(k));
       if (!paymentKey && itemCompWhere && typeof resolveSgdComparisonAmount === 'function' &&
           resolveSgdComparisonAmount(item) > 0) {

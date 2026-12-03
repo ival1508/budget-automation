@@ -39,11 +39,17 @@ function savePendingTransactions(transactionsArray, existingToken) {
     if (jsonPayload.length > 720000) throw new Error('This proposal is too large. Please approve a smaller receipt batch.');
     const revision = Utilities.getUuid();
     let chunks = 0;
+    const chunkMap = {};
     for (let offset = 0; offset < jsonPayload.length;) {
       let end = Math.min(offset + 18000, jsonPayload.length);
       if (end < jsonPayload.length && /[\uD800-\uDBFF]/.test(jsonPayload[end - 1])) end--;
-      cache.put(token + ':' + revision + ':' + chunks++, jsonPayload.slice(offset, end), CACHE_EXPIRATION_SECONDS);
+      chunkMap[token + ':' + revision + ':' + chunks++] = jsonPayload.slice(offset, end);
       offset = end;
+    }
+    if (typeof cache.putAll === 'function') {
+      cache.putAll(chunkMap, CACHE_EXPIRATION_SECONDS);
+    } else {
+      Object.keys(chunkMap).forEach(k => cache.put(k, chunkMap[k], CACHE_EXPIRATION_SECONDS));
     }
     cache.put(token, JSON.stringify({ pending_chunks: chunks, revision: revision }), CACHE_EXPIRATION_SECONDS);
   }
@@ -78,11 +84,24 @@ function getPendingTransactions(token) {
     const parsed = JSON.parse(cachedJson);
     if (Array.isArray(parsed)) return parsed;
     if (!parsed || !Number.isInteger(parsed.pending_chunks) || parsed.pending_chunks < 1 || parsed.pending_chunks > 41 || typeof parsed.revision !== 'string') return null;
-    let json = '';
+    const keys = [];
     for (let i = 0; i < parsed.pending_chunks; i++) {
-      const part = cache.get(token + ':' + parsed.revision + ':' + i);
-      if (part === null || part === undefined) return null;
-      json += part;
+      keys.push(token + ':' + parsed.revision + ':' + i);
+    }
+    let json = '';
+    if (typeof cache.getAll === 'function') {
+      const batch = cache.getAll(keys) || {};
+      for (let i = 0; i < keys.length; i++) {
+        const part = batch[keys[i]];
+        if (part === null || part === undefined) return null;
+        json += part;
+      }
+    } else {
+      for (let i = 0; i < keys.length; i++) {
+        const part = cache.get(keys[i]);
+        if (part === null || part === undefined) return null;
+        json += part;
+      }
     }
     const transactions = JSON.parse(json);
     return Array.isArray(transactions) ? transactions : null;

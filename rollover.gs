@@ -479,6 +479,12 @@ function syncYearEndRollover(source2026OrId, target2027OrId, options) {
       SpreadsheetApp.flush();
     }
 
+    if (typeof invalidateTransactionsDedupeCache === 'function') invalidateTransactionsDedupeCache(targetSs);
+    if (typeof invalidateCategoryBucketCache === 'function') invalidateCategoryBucketCache(targetSs);
+    if (typeof invalidateMerchantsCache === 'function') invalidateMerchantsCache(targetSs);
+    if (typeof invalidateReceiptProductsCache === 'function') invalidateReceiptProductsCache(targetSs);
+    if (typeof invalidateTripNamesCache === 'function') invalidateTripNamesCache(targetSs);
+
     return {
       status: 'synced',
       dryRun: false,

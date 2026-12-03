@@ -18,12 +18,45 @@ function doGet(e) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function _webhookReadScriptProp(key, optProps) {
+  if (typeof getMemoizedScriptProperty === 'function') {
+    return getMemoizedScriptProperty(key, optProps);
+  }
+  const store = optProps || PropertiesService.getScriptProperties();
+  return (store && typeof store.getProperty === 'function') ? store.getProperty(key) : null;
+}
+
+function _webhookSetScriptProp(key, value, optProps) {
+  if (typeof setMemoizedScriptProperty === 'function') {
+    setMemoizedScriptProperty(key, value, optProps);
+    return;
+  }
+  const store = optProps || PropertiesService.getScriptProperties();
+  if (store && typeof store.setProperty === 'function') store.setProperty(key, String(value));
+}
+
+function _webhookReadUserProp(key) {
+  if (typeof getMemoizedUserProperty === 'function') {
+    return getMemoizedUserProperty(key);
+  }
+  const store = PropertiesService.getUserProperties();
+  return (store && typeof store.getProperty === 'function') ? store.getProperty(key) : null;
+}
+
+function _webhookSetUserProp(key, value) {
+  if (typeof setMemoizedUserProperty === 'function') {
+    setMemoizedUserProperty(key, value);
+    return;
+  }
+  const store = PropertiesService.getUserProperties();
+  if (store && typeof store.setProperty === 'function') store.setProperty(key, String(value));
+}
+
 /** Both configured user membership and the explicit allowlist are required. */
 function getWebhookAccessPolicy(optProps) {
-  const props = optProps || PropertiesService.getScriptProperties();
-  const secret = props.getProperty('WEBHOOK_SECRET');
+  const secret = _webhookReadScriptProp('WEBHOOK_SECRET', optProps);
   if (typeof secret !== 'string' || !secret.trim()) throw new Error('WEBHOOK_SECRET is required.');
-  const rawIds = String(props.getProperty('AUTHORIZED_CHAT_IDS') || '').trim();
+  const rawIds = String(_webhookReadScriptProp('AUTHORIZED_CHAT_IDS', optProps) || '').trim();
   const ids = rawIds.split(',').map(id => id.trim()).filter(Boolean);
   if (!ids.length || ids.some(id => !/^-?[1-9]\d*$/.test(id))) {
     throw new Error('AUTHORIZED_CHAT_IDS must contain valid Telegram chat IDs.');
@@ -52,6 +85,13 @@ function getWebhookChatId(update) {
  * @return {GoogleAppsScript.HTML.HtmlOutput} Standard HTML output response.
  */
 function doPost(e) {
+  if (typeof withRequestMemo === 'function') {
+    return withRequestMemo(() => _doPostInner(e));
+  }
+  return _doPostInner(e);
+}
+
+function _doPostInner(e) {
   const requestStarted = Date.now();
   let authorizedChatId = null;
   let uploadProgress = null;
@@ -77,7 +117,7 @@ function doPost(e) {
       return HtmlService.createHtmlOutput('Unauthorized');
     }
     authorizedChatId = incomingChatId;
-    const botToken = props.getProperty('TELEGRAM_BOT_TOKEN');
+    const botToken = _webhookReadScriptProp('TELEGRAM_BOT_TOKEN', props);
 
     // 2a. Anti-Loop Guard: Prevent Telegram retry loop on long-running updates
     if (update && update.update_id) {
@@ -87,12 +127,12 @@ function doPost(e) {
         Logger.log(`⏭️ Skipping duplicate Telegram update_id retry: ${update.update_id}`);
         return HtmlService.createHtmlOutput('OK');
       }
-      cache.put(lockKey, '1', 600); // Lock for 10 minutes
+      cache.put(lockKey, '1', 21600); // Lock for 6 hours (max CacheService TTL)
     }
 
     // Retain the legacy fallback only after authorization; broadcasts use USERS.
-    if (!props.getProperty('TELEGRAM_CHAT_ID')) {
-      props.setProperty('TELEGRAM_CHAT_ID', authorizedChatId);
+    if (!_webhookReadScriptProp('TELEGRAM_CHAT_ID', props)) {
+      _webhookSetScriptProp('TELEGRAM_CHAT_ID', authorizedChatId, props);
       Logger.log('✅ Authorized Telegram Chat ID captured: ' + authorizedChatId);
     }
 
@@ -146,6 +186,7 @@ function doPost(e) {
           return HtmlService.createHtmlOutput('OK');
         }
         if (textTrimmed === '/mandatory' || textTrimmed.indexOf('/mandatory@') === 0) {
+          sendTelegramChatAction(chatId, 'typing', botToken);
           if (typeof sendWeeklyMandatoryAudit === 'function') {
             sendWeeklyMandatoryAudit(chatId);
           }
@@ -153,6 +194,7 @@ function doPost(e) {
         }
         const itemsCommand = /^\/items(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(textTrimmed);
         if (itemsCommand) {
+          sendTelegramChatAction(chatId, 'typing', botToken);
           const argument = (itemsCommand[1] || '').trim();
           if (argument.toLowerCase() === 'status') {
             sendTelegramMessage(previewReceiptCapture(undefined, chatId).message, chatId);
@@ -196,9 +238,28 @@ function doPost(e) {
         }
         const checkinCmd = /^\/check-?in(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(textTrimmed);
         if (checkinCmd) {
+          sendTelegramChatAction(chatId, 'typing', botToken);
           if (typeof handleTelegramCheckinInput === 'function') {
             handleTelegramCheckinInput({ chatId: chatId, textArgs: (checkinCmd[1] || '').trim() });
           }
+          return HtmlService.createHtmlOutput('OK');
+        }
+        if (/^\/(?:start|help)(?:@\w+)?(?:\s|$)/i.test(textTrimmed)) {
+          sendTelegramMessage(
+            '<b>Budget Automation Bot — Commands</b>\n\n' +
+            '<b>Log spends:</b> Send text (e.g. <code>grab 14.20</code>), bank screenshot(s), itemized receipt photo/PDF, or voice note.\n' +
+            '<b>Edit proposal:</b> Reply to the proposal card, tap <b>Edit</b>, or use <code>/edit ...</code> / <code>/cancel</code>.\n\n' +
+            '<b>Status &amp; reports:</b>\n' +
+            '• <code>/mandatory</code> — Monthly fixed bills audit\n' +
+            '• <code>/items</code> (<code>details</code> | <code>YYYY-MM</code> | <code>status</code>) — Grocery basket review\n' +
+            '• <code>/trips</code> — Travel plan gates &amp; Wise sweep\n' +
+            '• <code>/tax</code> — CapitalPlan &amp; IRAS tax relief\n' +
+            '• <code>/loans</code> — Mortgage, Auto &amp; Papa loan status\n' +
+            '• <code>/subs</code> — Subscriptions radar\n' +
+            '• <code>/kids</code> — Kids education &amp; VT custody\n' +
+            '• <code>/checkin</code> — Asset &amp; balance check-in',
+            chatId
+          );
           return HtmlService.createHtmlOutput('OK');
         }
 
@@ -238,7 +299,7 @@ function doPost(e) {
               }
               
               if (typeof refreshProposalCard === 'function') {
-                refreshProposalCard(chatId, msgId, token, transactions);
+                refreshProposalCard(chatId, msgId, token, transactions, { skipDedupeCheck: true, skipSave: true });
               }
               return HtmlService.createHtmlOutput('OK');
             }
@@ -253,6 +314,12 @@ function doPost(e) {
           return HtmlService.createHtmlOutput('OK');
         }
         // --- END INTERCEPT ---
+
+        // Fast-reject unknown slash commands before hitting Gemini extraction.
+        if (/^\/[a-z0-9_-]+(?:@\w+)?(?:\s|$)/i.test(textTrimmed)) {
+          sendTelegramMessage('ℹ️ Unknown command. Send /help to see available commands.', chatId);
+          return HtmlService.createHtmlOutput('OK');
+        }
 
         if (handleTelegramProposalComment(message)) {
           return HtmlService.createHtmlOutput('OK');
@@ -304,8 +371,8 @@ function doPost(e) {
         }
         const mediaInputs = [];
         if (Array.isArray(message.photo) && message.photo.length > 0) {
-          const largestPhoto = message.photo[message.photo.length - 1];
-          const filePath = getTelegramFilePath(largestPhoto.file_id, botToken);
+          const chosenPhoto = selectOptimalTelegramPhoto(message.photo);
+          const filePath = getTelegramFilePath(chosenPhoto.file_id, botToken);
           mediaInputs.push(fetchTelegramFileAsBase64(filePath, botToken));
         } else if (doc && isImageDoc) {
           const filePath = getTelegramFilePath(doc.file_id, botToken);
@@ -329,13 +396,16 @@ function doPost(e) {
         inputs.push({ text: effectiveCaption });
       }
 
-      // Start live step-by-step progress bar for the user's upload (PDF, photo/image, voice, or text).
+      // Start live step-by-step progress bar for media uploads (PDF, photo/image, voice);
+      // fast plain-text spends use lightweight typing action to avoid 3 sequential progress RPCs.
       const progressKind = isPdfDoc ? 'pdf'
         : hasPhotoMedia ? 'photo'
         : message.voice ? 'voice'
         : (message.text && message.text.trim()) ? 'text'
         : null;
-      if (progressKind) {
+      if (progressKind === 'text') {
+        sendTelegramChatAction(chatId, 'typing', botToken);
+      } else if (progressKind) {
         uploadProgress = startTelegramUploadProgress(chatId, progressKind, {
           mediaGroupId: message.media_group_id || null,
           botToken: botToken
@@ -345,8 +415,8 @@ function doPost(e) {
       // Case B: Photo input (Receipt / Bank Screenshot)
       if (Array.isArray(message.photo) && message.photo.length > 0) {
         const downloadStarted = Date.now();
-        const largestPhoto = message.photo[message.photo.length - 1];
-        const filePath = getTelegramFilePath(largestPhoto.file_id, botToken);
+        const chosenPhoto = selectOptimalTelegramPhoto(message.photo);
+        const filePath = getTelegramFilePath(chosenPhoto.file_id, botToken);
         const photoMediaObj = fetchTelegramFileAsBase64(filePath, botToken);
         inputs.push(photoMediaObj);
         logProposalTiming('photo_download', downloadStarted);
@@ -527,7 +597,7 @@ function doPost(e) {
           // Phase 3: Save state in CacheService (preserve activeToken if refining an active proposal)
           const tokenToSave = (effectiveBaseProposal && effectiveBaseProposal.length > 0 && activeToken) ? activeToken : null;
           const token = savePendingTransactions(finalTransactionsToConfirm, tokenToSave);
-          userProperties.setProperty(activeTokenKey, token);
+          _webhookSetUserProp(activeTokenKey, token);
           rememberReceiptCaptureEvent(chatId, 'upload', extractedTransactions);
           if (message.media_group_id) {
             Logger.log(`[Album photo] group=${message.media_group_id}; message=${message.message_id}; extracted=${extractedTransactions.length}; proposal_rows=${finalTransactionsToConfirm.length}`);
@@ -567,7 +637,7 @@ function doPost(e) {
     if (uploadProgress) uploadProgress.fail(safeErrMessage);
     // Processing errors can notify only the identity that already passed both gates.
     try {
-      const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+      const botToken = _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
       if (botToken) {
         const errUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
         fetchWithRetry(errUrl, {
@@ -814,11 +884,57 @@ function fetchTelegramProgressApi(url, options, maxRetries = 3) {
   throw new Error(redactSecretsFromText(lastError && lastError.message));
 }
 
+function sendTelegramChatAction(chatId, action, optBotToken) {
+  if (!chatId || typeof UrlFetchApp === 'undefined' || !UrlFetchApp || typeof UrlFetchApp.fetch !== 'function') {
+    return false;
+  }
+  const botToken = optBotToken || _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
+  if (!botToken) return false;
+  try {
+    UrlFetchApp.fetch(`https://api.telegram.org/bot${botToken}/sendChatAction`, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify({ chat_id: chatId, action: action || 'typing' }),
+      muteHttpExceptions: true
+    });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Selects an OCR-crisp Telegram photo variant without downloading bloated 2560px+ originals
+ * when a suitable >=1280px (and >=600px minor edge, protecting tall scrolling screenshots) exists.
+ */
+function selectOptimalTelegramPhoto(photoArray) {
+  if (!Array.isArray(photoArray) || photoArray.length === 0) return null;
+  if (photoArray.length === 1) return photoArray[0];
+  let best = null;
+  let bestPixels = Infinity;
+  for (let i = 0; i < photoArray.length; i++) {
+    const p = photoArray[i];
+    const w = Number(p && p.width) || 0;
+    const h = Number(p && p.height) || 0;
+    if (w <= 0 || h <= 0) continue;
+    const major = Math.max(w, h);
+    const minor = Math.min(w, h);
+    if (major >= 1280 && minor >= 600) {
+      const pixels = w * h;
+      if (pixels < bestPixels) {
+        bestPixels = pixels;
+        best = p;
+      }
+    }
+  }
+  return best || photoArray[photoArray.length - 1];
+}
+
 function editTelegramProgressMessage(chatId, messageId, htmlText) {
   if (!chatId || !messageId || typeof UrlFetchApp === 'undefined' || !UrlFetchApp || typeof UrlFetchApp.fetch !== 'function') {
     return false;
   }
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) return false;
   try {
     const response = fetchTelegramProgressApi(`https://api.telegram.org/bot${botToken}/editMessageText`, {
@@ -839,7 +955,7 @@ function deleteTelegramProgressMessage(chatId, messageId) {
   if (!chatId || !messageId || typeof UrlFetchApp === 'undefined' || !UrlFetchApp || typeof UrlFetchApp.fetch !== 'function') {
     return false;
   }
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) return false;
   try {
     const response = fetchTelegramProgressApi(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
@@ -872,7 +988,7 @@ function getTelegramPendingUpdateCount(optBotToken) {
   if (typeof UrlFetchApp === 'undefined' || !UrlFetchApp || typeof UrlFetchApp.fetch !== 'function') {
     return null;
   }
-  const botToken = optBotToken || PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = optBotToken || _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) return null;
   try {
     const response = fetchTelegramProgressApi(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
@@ -964,13 +1080,15 @@ function readTrackedProgressCardIds(chatId) {
   const key = progressTrackedCardsKey(chatId);
   const cache = getProgressCacheSafe();
   const fromCache = readProgressCacheJson(cache, key);
-  if (Array.isArray(fromCache) && fromCache.length > 0) return fromCache;
+  if (Array.isArray(fromCache)) return fromCache;
   const userProps = getProgressUserPropsSafe();
   if (!userProps) return [];
   try {
     const raw = userProps.getProperty(key);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    const clean = Array.isArray(parsed) ? parsed : [];
+    if (cache) writeProgressCacheJson(cache, key, clean, PROGRESS_CARD_TRACK_TTL_SECONDS);
+    return clean;
   } catch (_) {
     return [];
   }
@@ -982,8 +1100,7 @@ function writeTrackedProgressCardIds(chatId, ids) {
   const clean = Array.from(new Set((ids || []).filter(Boolean).map(id => Number(id) || id))).slice(-10);
   const cache = getProgressCacheSafe();
   if (cache) {
-    if (clean.length > 0) writeProgressCacheJson(cache, key, clean, PROGRESS_CARD_TRACK_TTL_SECONDS);
-    else { try { cache.remove(key); } catch (_) {} }
+    writeProgressCacheJson(cache, key, clean, PROGRESS_CARD_TRACK_TTL_SECONDS);
   }
   const userProps = getProgressUserPropsSafe();
   if (userProps) {
@@ -1025,6 +1142,19 @@ function sweepTrackedProgressCards(chatId, optKeepMessageId) {
 function readPhotoBatchItems(cache, batchId, maxIndex) {
   const items = [];
   const count = Math.max(0, Number(maxIndex) || 0);
+  if (!cache || count === 0) return items;
+  if (count > 1 && typeof cache.getAll === 'function') {
+    const keys = [];
+    for (let i = 1; i <= count; i++) keys.push(photoBatchItemKey(batchId, i));
+    try {
+      const batch = cache.getAll(keys) || {};
+      for (let i = 0; i < keys.length; i++) {
+        const raw = batch[keys[i]];
+        try { items.push(raw ? JSON.parse(raw) : null); } catch (_) { items.push(null); }
+      }
+      return items;
+    } catch (_) {}
+  }
   for (let i = 1; i <= count; i++) {
     items.push(readProgressCacheJson(cache, photoBatchItemKey(batchId, i)));
   }
@@ -1238,7 +1368,8 @@ function startTelegramPhotoBatchProgress(chatId, optOptions) {
 
   const priorSlots = cache ? readPhotoBatchItems(cache, meta.batchId, myIndex - 1) : [];
   const settledBefore = priorSlots.filter(item => item && (item.status === 'done' || item.status === 'failed')).length;
-  const pendingAtStart = getTelegramPendingUpdateCount(botToken);
+  const isMultiPhotoContext = Boolean(mediaGroupId || priorSlots.length > 0 || (meta && Number(meta.total) > 1));
+  const pendingAtStart = isMultiPhotoContext ? getTelegramPendingUpdateCount(botToken) : 0;
   if (pendingAtStart !== null && pendingAtStart > 0) {
     meta.total = Math.max(Number(meta.total) || 1, myIndex, settledBefore + Math.min(pendingAtStart, 20));
   } else {
@@ -1370,6 +1501,10 @@ function startTelegramPhotoBatchProgress(chatId, optOptions) {
   };
 
   let finished = false;
+  const shouldSkipSingleFinalizeEdit = stepId => (
+    stepId === 'finalize' && !Boolean(meta.mediaGroupId || mediaGroupId) &&
+    (Number(meta.total) || 1) <= 1 && myIndex <= 1
+  );
   return {
     getState: () => JSON.parse(JSON.stringify(mySlot)),
     getMessageId: () => syncLatestMeta().messageId,
@@ -1393,7 +1528,8 @@ function startTelegramPhotoBatchProgress(chatId, optOptions) {
       mySlot.percent = mySlot.steps[targetIndex].percent;
       if (stepId === 'extract') {
         const activeMeta = syncLatestMeta();
-        if ((Number(activeMeta.total) || 1) <= myIndex) {
+        if (Boolean(activeMeta.mediaGroupId || mediaGroupId) && pendingAtStart !== 0 &&
+            (Number(activeMeta.total) || 1) <= myIndex) {
           const pendingNow = getTelegramPendingUpdateCount(botToken);
           if (pendingNow !== null && pendingNow > 1) {
             const priors = cache ? readPhotoBatchItems(cache, activeMeta.batchId, myIndex - 1) : [];
@@ -1404,6 +1540,10 @@ function startTelegramPhotoBatchProgress(chatId, optOptions) {
             meta = activeMeta;
           }
         }
+      }
+      if (shouldSkipSingleFinalizeEdit(stepId)) {
+        writeProgressCacheJson(cache, photoBatchItemKey(meta.batchId, myIndex), mySlot, PHOTO_BATCH_TTL_SECONDS);
+        return;
       }
       flushBatchEdit();
     },
@@ -1417,6 +1557,10 @@ function startTelegramPhotoBatchProgress(chatId, optOptions) {
         }
         target.status = 'active';
         mySlot.percent = target.percent;
+        if (shouldSkipSingleFinalizeEdit(stepId)) {
+          writeProgressCacheJson(cache, photoBatchItemKey(meta.batchId, myIndex), mySlot, PHOTO_BATCH_TTL_SECONDS);
+          return;
+        }
         flushBatchEdit();
       }
     },
@@ -1502,6 +1646,7 @@ function startTelegramUploadProgress(chatId, kind, optOptions) {
       state.steps[targetIndex].status = 'active';
       state.steps[targetIndex].detail = activeDetail || '';
       state.percent = state.steps[targetIndex].percent;
+      if (stepId === 'finalize') return;
       flushEdit();
     },
     ensureStepStarted: stepId => {
@@ -1514,6 +1659,7 @@ function startTelegramUploadProgress(chatId, kind, optOptions) {
         }
         target.status = 'active';
         state.percent = target.percent;
+        if (stepId === 'finalize') return;
         flushEdit();
       }
     },
@@ -1579,7 +1725,7 @@ function fetchWithRetry(url, options, maxRetries = 3) {
  * @return {string} Relative file path (e.g. 'photos/file_0.jpg').
  */
 function getTelegramFilePath(fileId, botToken) {
-  const token = botToken || PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const token = botToken || _webhookReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!token) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing in Script Properties.');
   }

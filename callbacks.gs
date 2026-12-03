@@ -6,6 +6,36 @@
  * and updates Merchant Memory (§5.1, §5.2, §6.4).
  */
 
+function _cbRecomputeNeedsReview(item) {
+  if (!item) return;
+  const flags = Array.isArray(item.flags) ? item.flags : [];
+  const hasOtherFlags = flags.some(f => f !== 'force_add');
+  const hasLowConf = Boolean(item.confidence && (item.confidence.category < 0.8 || item.confidence.amount < 0.9));
+  const isForeign = Boolean(item.currency && item.currency !== 'SGD');
+  if (!hasOtherFlags && !hasLowConf && !isForeign) {
+    item.needs_review = false;
+  }
+}
+
+function _cbEditAndAck(chatId, messageId, text, replyMarkup, queryId, ackText, showAlert, optIsDiscard) {
+  if (typeof dispatchTelegramEditAndAck === 'function') {
+    return dispatchTelegramEditAndAck(chatId, messageId, text, replyMarkup, queryId, ackText, showAlert, optIsDiscard);
+  }
+  const res = optIsDiscard
+    ? sendDiscardedMessage(chatId, messageId, text)
+    : editTelegramMessage(chatId, messageId, text, replyMarkup);
+  if (queryId) answerCallbackQuery(queryId, ackText, showAlert);
+  return res;
+}
+
+function _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, ackText, showAlert, optOptions) {
+  if (typeof dispatchTelegramRefreshAndAck === 'function') {
+    return dispatchTelegramRefreshAndAck(chatId, messageId, token, transactions, queryId, ackText, showAlert, optOptions);
+  }
+  if (queryId) answerCallbackQuery(queryId, ackText, showAlert);
+  return refreshProposalCard(chatId, messageId, token, transactions, optOptions);
+}
+
 /**
  * Handles incoming Telegram Callback Queries from inline keyboard buttons.
  * 
@@ -14,6 +44,7 @@
 function handleCallbackQuery(callbackQuery) {
   if (!callbackQuery || !callbackQuery.data) return;
 
+  const cbStarted = Date.now();
   const queryId = callbackQuery.id;
   const dataParts = callbackQuery.data.split(':');
   const action = dataParts[0];
@@ -31,8 +62,7 @@ function handleCallbackQuery(callbackQuery) {
   if (action === 'discard') {
     clearPendingTransactions(token);
     finishTelegramProposalComment(chatId, token);
-    sendDiscardedMessage(chatId, messageId, '🗑️ Discarded by user.');
-    answerCallbackQuery(queryId, 'Discarded');
+    _cbEditAndAck(chatId, messageId, '🗑️ Discarded by user.', null, queryId, 'Discarded', false, true);
     return;
   }
 
@@ -91,8 +121,8 @@ function handleCallbackQuery(callbackQuery) {
         sendDuplicateWizardMessage(chatId, messageId, token, transactions, index);
         answerCallbackQuery(queryId, 'Review before recording a separate purchase');
       } else {
-        refreshProposalCard(chatId, messageId, token, transactions);
-        answerCallbackQuery(queryId, 'Review and approve as a new purchase');
+        _cbRefreshAndAck(chatId, messageId, token, transactions, queryId,
+          'Review and approve as a new purchase', false, { skipDedupeCheck: true, skipSave: true });
       }
       return;
     }
@@ -132,21 +162,21 @@ function handleCallbackQuery(callbackQuery) {
       (details ? '\n\n' + details : '');
     if (transactions.length) {
       savePendingTransactions(transactions, token);
-      editTelegramMessage(chatId, messageId, notice + '\n\n' + formatTransactionConfirmationHtml(transactions),
-        getMainProposalKeyboard(token, transactions));
+      _cbEditAndAck(chatId, messageId, notice + '\n\n' + formatTransactionConfirmationHtml(transactions),
+        getMainProposalKeyboard(token, transactions), queryId, 'Receipt items saved; payment unchanged', false, false);
     } else {
-      editTelegramMessage(chatId, messageId, notice, null);
+      _cbEditAndAck(chatId, messageId, notice, null, queryId, 'Receipt items saved; payment unchanged', false, false);
       clearPendingTransactions(token);
     }
-    answerCallbackQuery(queryId, 'Receipt items saved; payment unchanged');
     return;
   }
 
   // 3. ACTION: APPROVE ALL
   if (action === 'approve') {
-    // Re-evaluate duplicates against sheet on latest transaction state
+    // Re-evaluate duplicates against live sheet state on Approve so fuzzy / ~1% cross-border
+    // duplicates added manually in Sheets are never missed by the Duplicate Intercept Wizard.
     if (typeof flagExistingDuplicates === 'function') {
-      transactions = flagExistingDuplicates(transactions);
+      transactions = flagExistingDuplicates(transactions, undefined, { bypassCache: true });
       savePendingTransactions(transactions, token);
     }
 
@@ -160,7 +190,7 @@ function handleCallbackQuery(callbackQuery) {
       return;
     }
 
-    // Otherwise, proceed with normal clean write
+    // Otherwise, proceed with normal clean write (write BEFORE acknowledging)
     const result = appendTransactions(transactions, undefined, false);
     rememberReceiptCaptureEvent(chatId, 'approve', transactions, result);
 
@@ -171,16 +201,15 @@ function handleCallbackQuery(callbackQuery) {
       sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
     }
 
-    answerCallbackQuery(queryId, `Saved ${result.writtenCount} row(s) to Sheet! ✅`);
-
     const summaryHeader = `<b>✅ Logged to Sheet!</b> (${result.writtenCount} added${result.skippedCount > 0 ? `, ${result.skippedCount} duplicate skipped` : ''})\n\n`;
     const updatedBody = formatTransactionConfirmationHtml(transactions, false);
     const finalMessage = summaryHeader + updatedBody +
       (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(result) : '');
 
-    editTelegramMessage(chatId, messageId, finalMessage, null);
+    _cbEditAndAck(chatId, messageId, finalMessage, null, queryId, `Saved ${result.writtenCount} row(s) to Sheet! ✅`, false, false);
     clearPendingTransactions(token);
     finishTelegramProposalComment(chatId, token);
+    Logger.log(`[Callback timing] approve_total: ${Date.now() - cbStarted}ms`);
     return;
   }
 
@@ -198,8 +227,7 @@ function handleCallbackQuery(callbackQuery) {
 
   // 5. ACTION: BACK TO MAIN PROPOSAL
   if (action === 'back_to_main') {
-    answerCallbackQuery(queryId);
-    refreshProposalCard(chatId, messageId, token, transactions);
+    _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, '', false, { skipDedupeCheck: true, skipSave: true });
     return;
   }
 
@@ -224,15 +252,16 @@ function handleCallbackQuery(callbackQuery) {
       if (transactions.length === 0) {
         clearPendingTransactions(token);
         finishTelegramProposalComment(chatId, token);
-        sendDiscardedMessage(chatId, messageId, '🗑️ All items removed. Discarded.');
-        answerCallbackQuery(queryId, 'All items removed');
+        _cbEditAndAck(chatId, messageId, '🗑️ All items removed. Discarded.', null, queryId, 'All items removed', false, true);
         return;
       }
       
-      // Otherwise, save the remaining items and refresh the menu
+      // Re-evaluate intra-batch duplicates once, save once, and refresh without a second scan
+      if (typeof flagExistingDuplicates === 'function') {
+        transactions = flagExistingDuplicates(transactions);
+      }
       savePendingTransactions(transactions, token);
-      refreshProposalCard(chatId, messageId, token, transactions);
-      answerCallbackQuery(queryId, 'Item removed');
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, 'Item removed', false, { skipDedupeCheck: true, skipSave: true });
     }
     return;
   }
@@ -265,22 +294,28 @@ function handleCallbackQuery(callbackQuery) {
     const selectedCategory = categories[catIndex];
 
     if (!isNaN(itemIndex) && transactions[itemIndex] && selectedCategory) {
+      const prevCategory = transactions[itemIndex].category;
       captureTelegramRuleBaseline(transactions[itemIndex]);
       transactions[itemIndex].category = selectedCategory;
       
       // A one-off correction must not create a rule for every matching merchant.
       transactions[itemIndex].manual_merchant_category = true;
+      // Clear stale unknown_category flag before re-enriching so needs_review resets cleanly.
+      transactions[itemIndex].flags = (transactions[itemIndex].flags || []).filter(f => f !== 'unknown_category');
 
       // Re-enrich transaction to update 50/30/20 bucket and dedupe key
       transactions[itemIndex] = enrichTransaction(transactions[itemIndex]);
       
-      if (typeof flagExistingDuplicates === 'function') {
+      const affectsCcPayoff = (prevCategory === 'Кредитка' || selectedCategory === 'Кредитка');
+      if (affectsCcPayoff && typeof flagExistingDuplicates === 'function') {
         transactions = flagExistingDuplicates(transactions);
+      } else {
+        _cbRecomputeNeedsReview(transactions[itemIndex]);
       }
       
       savePendingTransactions(transactions, token);
-      answerCallbackQuery(queryId, `Category -> ${selectedCategory}`);
-      refreshProposalCard(chatId, messageId, token, transactions);
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, `Category -> ${selectedCategory}`, false, { skipDedupeCheck: true, skipSave: true });
+      Logger.log(`[Callback timing] edit_total (${action}): ${Date.now() - cbStarted}ms`);
     }
     return;
   }
@@ -310,8 +345,8 @@ function handleCallbackQuery(callbackQuery) {
       }
       
       savePendingTransactions(transactions, token);
-      answerCallbackQuery(queryId, `Account -> ${newAccount}`);
-      refreshProposalCard(chatId, messageId, token, transactions);
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, `Account -> ${newAccount}`, false, { skipDedupeCheck: true, skipSave: true });
+      Logger.log(`[Callback timing] edit_total (${action}): ${Date.now() - cbStarted}ms`);
     }
     return;
   }
@@ -342,15 +377,12 @@ function handleCallbackQuery(callbackQuery) {
       }
 
       savePendingTransactions(transactions, token);
-      
-      if (transactions[itemIndex].type !== selectedType) {
-        answerCallbackQuery(queryId, '⚠️ Cannot set Mandatory Expense. Change the category to a fixed expense (e.g., Rent, Auto) first.', true);
-      } else {
-        answerCallbackQuery(queryId, 'Type updated');
-      }
-      
-      savePendingTransactions(transactions, token);
-      refreshProposalCard(chatId, messageId, token, transactions);
+      const rejectedMandatory = transactions[itemIndex].type !== selectedType;
+      const ackMsg = rejectedMandatory
+        ? '⚠️ Cannot set Mandatory Expense. Change the category to a fixed expense (e.g., Rent, Auto) first.'
+        : 'Type updated';
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, ackMsg, rejectedMandatory, { skipDedupeCheck: true, skipSave: true });
+      Logger.log(`[Callback timing] edit_total (${action}): ${Date.now() - cbStarted}ms`);
     }
     return;
   }
@@ -365,17 +397,10 @@ function handleCallbackQuery(callbackQuery) {
       }
 
       // Re-evaluate needs_review: clear if no other flags or low confidence exist
-      const hasOtherFlags = item.flags.some(f => f !== 'force_add');
-      const hasLowConf = item.confidence && (item.confidence.category < 0.8 || item.confidence.amount < 0.9);
-      const isForeign = item.currency && item.currency !== 'SGD';
-
-      if (!hasOtherFlags && !hasLowConf && !isForeign) {
-        item.needs_review = false;
-      }
+      _cbRecomputeNeedsReview(item);
 
       savePendingTransactions(transactions, token);
-      answerCallbackQuery(queryId, 'Force add enabled');
-      refreshProposalCard(chatId, messageId, token, transactions);
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, 'Force add enabled', false, { skipDedupeCheck: true, skipSave: true });
     }
     return;
   }
@@ -391,8 +416,7 @@ function handleCallbackQuery(callbackQuery) {
       item.needs_review = true;
 
       savePendingTransactions(transactions, token);
-      answerCallbackQuery(queryId, 'Undo force add applied');
-      refreshProposalCard(chatId, messageId, token, transactions);
+      _cbRefreshAndAck(chatId, messageId, token, transactions, queryId, 'Undo force add applied', false, { skipDedupeCheck: true, skipSave: true });
     }
     return;
   }
@@ -415,13 +439,16 @@ function handleCallbackQuery(callbackQuery) {
         updateMerchantLearningStore(transactions, chatId, writeResult);
       } catch (e) {
         Logger.log(`Warning: Failed to update merchant learning store: ${e.message}`);
-      sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
+        sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
       }
       
-      sendDiscardedMessage(chatId, messageId, '✅ <b>Logged to Sheet!</b> (Includes forced duplicates)' +
-        (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(writeResult) : ''));
+      _cbEditAndAck(chatId, messageId, '✅ <b>Logged to Sheet!</b> (Includes forced duplicates)' +
+        (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(writeResult) : ''),
+        null, queryId, 'Forced all items', false, true);
       clearPendingTransactions(token);
       finishTelegramProposalComment(chatId, token);
+      Logger.log(`[Callback timing] approve_total (force_all): ${Date.now() - cbStarted}ms`);
+      return;
     }
     answerCallbackQuery(queryId, 'Forced all items');
     return;
@@ -450,16 +477,19 @@ function handleCallbackQuery(callbackQuery) {
           updateMerchantLearningStore(cleanToLog, chatId, writeResult);
         } catch (e) {
           Logger.log(`Warning: Failed to update merchant learning store: ${e.message}`);
-      sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
+          sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
         }
       }
       rememberReceiptCaptureEvent(chatId, 'skip duplicates', transactions, itemResult);
-      sendDiscardedMessage(chatId, messageId, (cleanToLog.length
+      _cbEditAndAck(chatId, messageId, (cleanToLog.length
         ? `✅ <b>Logged clean items!</b> (${skippedCount} duplicate(s) skipped)`
         : 'All duplicate transactions skipped; no new ledger rows.') +
-        (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(itemResult) : ''));
+        (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(itemResult) : ''),
+        null, queryId, 'Skipped duplicates', false, true);
       clearPendingTransactions(token);
       finishTelegramProposalComment(chatId, token);
+      Logger.log(`[Callback timing] approve_total (skip_dups): ${Date.now() - cbStarted}ms`);
+      return;
     }
     answerCallbackQuery(queryId, 'Skipped duplicates');
     return;
@@ -527,7 +557,7 @@ function handleCallbackQuery(callbackQuery) {
         updateMerchantLearningStore(cleanToLog, chatId, writeResult);
       } catch (e) {
         Logger.log(`Warning: Failed to update merchant learning store: ${e.message}`);
-      sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
+        sendTelegramMessage("⚠️ Transactions saved, but rule recording or recap failed. Please review before relying on the new rules.", chatId);
       }
       
     }
@@ -535,11 +565,12 @@ function handleCallbackQuery(callbackQuery) {
     const msg = cleanToLog.length
       ? `✅ <b>Logged to Sheet!</b> (${cleanToLog.length} added${skippedCount > 0 ? `, ${skippedCount} duplicate skipped` : ''})`
       : 'All duplicate transactions skipped; no new ledger rows.';
-    sendDiscardedMessage(chatId, messageId, msg + (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(itemResult) : ''));
+    _cbEditAndAck(chatId, messageId, msg + (typeof receiptCaptureSummary === 'function' ? receiptCaptureSummary(itemResult) : ''),
+      null, queryId, 'All choices applied', false, true);
     
     clearPendingTransactions(token);
     finishTelegramProposalComment(chatId, token);
-    answerCallbackQuery(queryId, 'All choices applied');
+    Logger.log(`[Callback timing] approve_total (resolve_dup): ${Date.now() - cbStarted}ms`);
     return;
   }
 
@@ -568,6 +599,7 @@ function updateMerchantLearningStore(transactions, chatId, writeResult) {
   recordApprovedTelegramRules(approved, chatId);
   if (!Array.isArray(transactions) || transactions.length === 0) return;
 
+  const entries = [];
   for (let i = 0; i < transactions.length; i++) {
     const txn = transactions[i];
     if (txn.manual_merchant_category) continue;
@@ -576,9 +608,18 @@ function updateMerchantLearningStore(transactions, chatId, writeResult) {
 
     const rawWhere = (txn.raw_where || txn.raw_snippet || '').trim();
     const category = txn.category || 'Другое';
+    entries.push({ rawWhere: rawWhere || cleanWhere, canonicalWhere: cleanWhere, category: category });
+  }
+  if (!entries.length) return;
 
+  if (typeof saveMerchantAliasesBatch === 'function' &&
+      (!saveMerchantAlias || saveMerchantAlias._isBuiltIn === true)) {
+    saveMerchantAliasesBatch(entries);
+    return;
+  }
+  for (let i = 0; i < entries.length; i++) {
     if (typeof saveMerchantAlias === 'function') {
-      saveMerchantAlias(rawWhere || cleanWhere, cleanWhere, category);
+      saveMerchantAlias(entries[i].rawWhere, entries[i].canonicalWhere, entries[i].category);
     }
   }
 }
@@ -626,12 +667,18 @@ function recordApprovedTelegramRules(transactions, chatId) {
     }
     if (!Object.keys(changes).length) continue;
     const key = telegramCorrectionRuleKey(before.source, before.account, before.currency);
-    const props = PropertiesService.getScriptProperties();
-    const previous = JSON.parse(props.getProperty(key) || 'null');
+    const previousRaw = typeof getMemoizedScriptProperty === 'function'
+      ? getMemoizedScriptProperty(key)
+      : PropertiesService.getScriptProperties().getProperty(key);
+    const previous = JSON.parse(previousRaw || 'null');
     const rule = { source: before.source, account: before.account, currency: before.currency,
       changes: Object.assign({}, previous ? previous.changes : {}, changes),
       before: before, recordedAt: new Date().toISOString(), origin: 'telegram' };
-    props.setProperty(key, JSON.stringify(rule));
+    if (typeof setMemoizedScriptProperty === 'function') {
+      setMemoizedScriptProperty(key, JSON.stringify(rule));
+    } else {
+      PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(rule));
+    }
     recaps.push(before.source + ' [' + before.account + ', ' + before.currency + ']: ' +
       Object.keys(changes).map(field => field + ': ' + before[field] + ' → ' + changes[field]).join('; '));
   }

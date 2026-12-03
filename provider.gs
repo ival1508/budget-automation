@@ -72,6 +72,10 @@ const PARSED_TRANSACTION_ITEMS_SCHEMA = Object.freeze({
     raw_snippet: {
       type: 'STRING',
       description: 'Verbatim text snippet or OCR line corresponding to this transaction.'
+    },
+    has_itemized_lines: {
+      type: 'BOOLEAN',
+      description: 'True only if an image/PDF visibly lists individual purchased product/fuel line items; false for bank app notifications/screenshots or summary slips.'
     }
   },
   required: [
