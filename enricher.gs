@@ -144,15 +144,230 @@ function toSmartTitleCase(str) {
  * Retrieves the merchant alias mapping from Script Properties.
  * @return {Object} Dictionary of normalized raw names to preferred names / category metadata.
  */
-function getMerchantAliases() {
-  const props = PropertiesService.getScriptProperties();
-  const aliasesJson = props.getProperty('MERCHANT_ALIASES');
-  if (!aliasesJson) return {};
-  try {
-    return JSON.parse(aliasesJson);
-  } catch (e) {
-    return {};
+function _enricherReadScriptProp(key) {
+  if (typeof getMemoizedScriptProperty === 'function') return getMemoizedScriptProperty(key);
+  return PropertiesService.getScriptProperties().getProperty(key);
+}
+
+function _enricherSetScriptProp(key, value) {
+  if (typeof setMemoizedScriptProperty === 'function') {
+    setMemoizedScriptProperty(key, value);
+    return;
   }
+  PropertiesService.getScriptProperties().setProperty(key, String(value));
+}
+
+function _enricherUtf8Bytes(str) {
+  if (typeof utf8ByteLength === 'function') return utf8ByteLength(str);
+  const text = String(str || '');
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) { bytes += 4; i++; }
+      else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function getMerchantAliases() {
+  const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+  if (memo && memo.merchantAliases !== undefined) {
+    return memo.merchantAliases;
+  }
+  const aliasesJson = _enricherReadScriptProp('MERCHANT_ALIASES');
+  let parsed = {};
+  if (aliasesJson) {
+    try {
+      const obj = JSON.parse(aliasesJson);
+      if (obj && typeof obj === 'object') parsed = obj;
+    } catch (e) {
+      parsed = {};
+    }
+  }
+  if (memo) memo.merchantAliases = parsed;
+  return parsed;
+}
+
+const MERCHANT_ALIASES_MAX_UTF8_BYTES = 8500;
+
+/**
+ * Batch-persists merchant alias mappings and category preferences in O(1) ScriptProperties
+ * and O(1) Merchants sheet reads/writes, enforcing the 9 KB PropertiesService UTF-8 cap.
+ *
+ * @param {Array<{rawWhere: string, canonicalWhere: string, category?: string}>} entries
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} [optSs]
+ */
+function saveMerchantAliasesBatch(entries, optSs) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+
+  const normalizedEntries = [];
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i] || {};
+    const rawName = String(item.rawWhere || '').trim();
+    const canonicalName = String(item.canonicalWhere || rawName).trim();
+    if (!canonicalName) continue;
+    normalizedEntries.push({
+      rawName: rawName || canonicalName,
+      canonicalName: canonicalName,
+      rawKey: normaliseWhere(rawName || canonicalName),
+      canonicalKey: normaliseWhere(canonicalName),
+      category: item.category || ''
+    });
+  }
+  if (!normalizedEntries.length) return;
+
+  // 1. Update Merchants sheet first in a single read + batch write so we have count metadata
+  //    for 9 KB eviction and permanent storage never loses any merchant.
+  const merchantCounts = Object.create(null);
+  try {
+    const merchantsSheet = typeof initializeLearningStore === 'function' ? initializeLearningStore(optSs) : null;
+    if (merchantsSheet) {
+      const lastRow = merchantsSheet.getLastRow();
+      const todayStr = formatSheetDate(new Date());
+      const byCanonicalKey = new Map();
+      const existingData = lastRow >= 2
+        ? merchantsSheet.getRange(2, 1, lastRow - 1, Math.max(5, merchantsSheet.getLastColumn())).getValues()
+        : [];
+      for (let r = 0; r < existingData.length; r++) {
+        const mName = String(existingData[r][0] || '').trim();
+        if (!mName) continue;
+        const cKey = normaliseWhere(mName);
+        const count = Number(existingData[r][2]) || 0;
+        merchantCounts[cKey] = count;
+        if (!byCanonicalKey.has(cKey)) {
+          byCanonicalKey.set(cKey, {
+            rowIndex: r + 2,
+            canonicalName: mName,
+            category: String(existingData[r][1] || 'Другое'),
+            count: count,
+            lastSeen: existingData[r][3] || todayStr,
+            aliases: String(existingData[r][4] || '').split(',').map(s => s.trim()).filter(Boolean),
+            dirty: false
+          });
+        }
+      }
+
+      const newRecords = [];
+      for (let i = 0; i < normalizedEntries.length; i++) {
+        const e = normalizedEntries[i];
+        let rec = byCanonicalKey.get(e.canonicalKey);
+        if (rec) {
+          rec.canonicalName = e.canonicalName;
+          rec.category = e.category || rec.category || 'Другое';
+          rec.count = (Number(rec.count) || 0) + 1;
+          rec.lastSeen = todayStr;
+          if (e.rawName && e.rawKey !== e.canonicalKey && !rec.aliases.includes(e.rawName)) {
+            rec.aliases.push(e.rawName);
+          }
+          rec.dirty = true;
+          merchantCounts[e.canonicalKey] = rec.count;
+        } else {
+          const aliasList = (e.rawName && e.rawKey !== e.canonicalKey) ? [e.rawName] : [];
+          rec = {
+            rowIndex: -1,
+            canonicalName: e.canonicalName,
+            category: e.category || 'Другое',
+            count: 1,
+            lastSeen: todayStr,
+            aliases: aliasList,
+            dirty: true
+          };
+          byCanonicalKey.set(e.canonicalKey, rec);
+          newRecords.push(rec);
+          merchantCounts[e.canonicalKey] = 1;
+        }
+      }
+
+      const dirtyExisting = [];
+      byCanonicalKey.forEach(rec => {
+        if (rec.rowIndex >= 2 && rec.dirty) dirtyExisting.push(rec);
+      });
+      if (dirtyExisting.length === 1) {
+        const rec = dirtyExisting[0];
+        merchantsSheet.getRange(rec.rowIndex, 1, 1, 5).setValues([[
+          rec.canonicalName, rec.category, rec.count, rec.lastSeen, rec.aliases.join(', ')
+        ]]);
+      } else if (dirtyExisting.length > 1) {
+        // Coalesce contiguous existing row updates into a single range write
+        dirtyExisting.sort((a, b) => a.rowIndex - b.rowIndex);
+        const minRow = dirtyExisting[0].rowIndex;
+        const maxRow = dirtyExisting[dirtyExisting.length - 1].rowIndex;
+        const dirtyByRow = new Map(dirtyExisting.map(r => [r.rowIndex, r]));
+        const block = [];
+        for (let rowNum = minRow; rowNum <= maxRow; rowNum++) {
+          const rec = dirtyByRow.get(rowNum);
+          if (rec) {
+            block.push([rec.canonicalName, rec.category, rec.count, rec.lastSeen, rec.aliases.join(', ')]);
+          } else {
+            const orig = existingData[rowNum - 2] || [];
+            block.push([orig[0] || '', orig[1] || '', orig[2] || '', orig[3] || '', orig[4] || '']);
+          }
+        }
+        merchantsSheet.getRange(minRow, 1, block.length, 5).setValues(block);
+      }
+
+      if (newRecords.length === 1 && typeof merchantsSheet.appendRow === 'function') {
+        const rec = newRecords[0];
+        merchantsSheet.appendRow([
+          rec.canonicalName, rec.category, rec.count, rec.lastSeen, rec.aliases.join(', ')
+        ]);
+      } else if (newRecords.length > 0) {
+        const appendStart = Math.max(2, merchantsSheet.getLastRow() + 1);
+        const rows = newRecords.map(rec => [
+          rec.canonicalName, rec.category, rec.count, rec.lastSeen, rec.aliases.join(', ')
+        ]);
+        merchantsSheet.getRange(appendStart, 1, rows.length, 5).setValues(rows);
+      }
+      if (typeof invalidateMerchantsCache === 'function') {
+        invalidateMerchantsCache(optSs);
+      }
+    }
+  } catch (e) {
+    Logger.log('Note: Failed to update Merchants sheet in saveMerchantAliasesBatch: ' + e.message);
+  }
+
+  // 2. Update MERCHANT_ALIASES in ScriptProperties once, enforcing 9 KB UTF-8 cap.
+  const aliases = Object.assign({}, getMerchantAliases());
+  const protectedKeys = new Set();
+  for (let i = 0; i < normalizedEntries.length; i++) {
+    const e = normalizedEntries[i];
+    const resolvedCat = e.category || (aliases[e.rawKey] && aliases[e.rawKey].category) || null;
+    delete aliases[e.rawKey];
+    const entryObj = resolvedCat ? { canonical: e.canonicalName, category: resolvedCat } : { canonical: e.canonicalName };
+    aliases[e.rawKey] = entryObj;
+    protectedKeys.add(e.rawKey);
+
+    if (e.canonicalKey !== e.rawKey && e.category &&
+        (!aliases[e.canonicalKey] || aliases[e.canonicalKey].category !== e.category)) {
+      delete aliases[e.canonicalKey];
+      aliases[e.canonicalKey] = { canonical: e.canonicalName, category: e.category };
+      protectedKeys.add(e.canonicalKey);
+    }
+  }
+
+  let serialized = JSON.stringify(aliases);
+  if (_enricherUtf8Bytes(serialized) > MERCHANT_ALIASES_MAX_UTF8_BYTES) {
+    const evictable = Object.keys(aliases).filter(k => !protectedKeys.has(k));
+    // Prefer evicting lowest-frequency / oldest entries first (still stored permanently in Merchants tab)
+    evictable.sort((a, b) => {
+      const ca = merchantCounts[a] || 0;
+      const cb = merchantCounts[b] || 0;
+      return ca - cb;
+    });
+    for (let i = 0; i < evictable.length && _enricherUtf8Bytes(serialized) > MERCHANT_ALIASES_MAX_UTF8_BYTES; i++) {
+      delete aliases[evictable[i]];
+      serialized = JSON.stringify(aliases);
+    }
+  }
+
+  _enricherSetScriptProp('MERCHANT_ALIASES', serialized);
+  const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+  if (memo) memo.merchantAliases = aliases;
 }
 
 /**
@@ -165,74 +380,9 @@ function getMerchantAliases() {
  */
 function saveMerchantAlias(rawName, newName, category) {
   if (!rawName && !newName) return;
-  const canonicalName = (newName || rawName).trim();
-  if (!canonicalName) return;
-
-  const aliases = getMerchantAliases();
-  const rawKey = normaliseWhere(rawName || canonicalName);
-
-  aliases[rawKey] = {
-    canonical: canonicalName,
-    category: category || (aliases[rawKey] && aliases[rawKey].category) || null
-  };
-
-  // If rawName differs from canonicalName, also register canonicalName key
-  const canonicalKey = normaliseWhere(canonicalName);
-  if (category && (!aliases[canonicalKey] || aliases[canonicalKey].category !== category)) {
-    aliases[canonicalKey] = {
-      canonical: canonicalName,
-      category: category
-    };
-  }
-
-  PropertiesService.getScriptProperties().setProperty('MERCHANT_ALIASES', JSON.stringify(aliases));
-
-  // Persist to Merchants sheet for permanent storage and auditability
-  try {
-    const merchantsSheet = initializeLearningStore();
-    const lastRow = merchantsSheet.getLastRow();
-    const todayStr = formatSheetDate(new Date());
-    let found = false;
-
-    if (lastRow >= 2) {
-      const numCols = Math.max(5, merchantsSheet.getLastColumn());
-      const data = merchantsSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
-      for (let r = 0; r < data.length; r++) {
-        const mName = String(data[r][0] || '').trim();
-        if (normaliseWhere(mName) === canonicalKey) {
-          found = true;
-          const currentCategory = category || data[r][1] || 'Другое';
-          const count = (Number(data[r][2]) || 0) + 1;
-          let aliasList = String(data[r][4] || '').split(',').map(s => s.trim()).filter(Boolean);
-          if (rawName && normaliseWhere(rawName) !== canonicalKey && !aliasList.includes(rawName.trim())) {
-            aliasList.push(rawName.trim());
-          }
-          merchantsSheet.getRange(r + 2, 1, 1, 5).setValues([[
-            canonicalName,
-            currentCategory,
-            count,
-            todayStr,
-            aliasList.join(', ')
-          ]]);
-          break;
-        }
-      }
-    }
-
-    if (!found) {
-      const aliasStr = (rawName && normaliseWhere(rawName) !== canonicalKey) ? rawName.trim() : '';
-      merchantsSheet.appendRow([
-        canonicalName,
-        category || 'Другое',
-        1,
-        todayStr,
-        aliasStr
-      ]);
-    }
-  } catch (e) {
-    Logger.log('Note: Failed to update Merchants sheet in saveMerchantAlias: ' + e.message);
-  }
+  saveMerchantAliasesBatch([{ rawWhere: rawName || newName, canonicalWhere: newName || rawName, category: category }]);
 }
+saveMerchantAlias._isBuiltIn = true;
 
 /**
  * Robustly normalizes any date input (Date object, ISO string, DD.MM.YYYY, DD/MM/YYYY)
@@ -243,7 +393,20 @@ function saveMerchantAlias(rawName, newName, category) {
  */
 function normalizeDateString(dateVal) {
   if (!dateVal) return '';
-  if (dateVal instanceof Date) {
+  const isDateObj = (dateVal instanceof Date || Object.prototype.toString.call(dateVal) === '[object Date]') &&
+    typeof dateVal.getTime === 'function';
+  if (isDateObj) {
+    const ms = dateVal.getTime();
+    if (!isNaN(ms)) {
+      // Singapore has been fixed at UTC+8 with zero DST since 1982.
+      const sgt = new Date(ms + 28800000);
+      const y = sgt.getUTCFullYear();
+      if (y >= 1982) {
+        const d = String(sgt.getUTCDate()).padStart(2, '0');
+        const m = String(sgt.getUTCMonth() + 1).padStart(2, '0');
+        return `${d}.${m}.${y}`;
+      }
+    }
     try {
       return Utilities.formatDate(dateVal, 'Asia/Singapore', 'dd.MM.yyyy');
     } catch (e) {
@@ -294,6 +457,19 @@ function compactWhere(where) {
 }
 
 /**
+ * Pure-JS canonical tuple string underlying generateDedupeKey.
+ * Bijective with generateDedupeKey without incurring V8<->Java SHA-256 bridge overhead
+ * across thousands of ephemeral sheet rows.
+ */
+function buildDedupeRawKey(date, account, amount, where) {
+  const normDate = normalizeDateString(date);
+  const normAccount = String(account || DEFAULT_ACCOUNT).toLowerCase().trim();
+  const roundedAmount = Number(amount || 0).toFixed(2);
+  const compWhere = compactWhere(where);
+  return `${normDate}|${normAccount}|${roundedAmount}|${compWhere}`;
+}
+
+/**
  * Generates a deterministic deduplication key for a transaction.
  * Specification (§6.7): hash(date, account, round(amount,2), normalise(where))
  * 
@@ -304,11 +480,7 @@ function compactWhere(where) {
  * @return {string} SHA-256 hex string deduplication key.
  */
 function generateDedupeKey(date, account, amount, where) {
-  const normDate = normalizeDateString(date);
-  const normAccount = (account || DEFAULT_ACCOUNT).toLowerCase().trim();
-  const roundedAmount = Number(amount || 0).toFixed(2);
-  const compWhere = compactWhere(where);
-  const rawKey = `${normDate}|${normAccount}|${roundedAmount}|${compWhere}`;
+  const rawKey = buildDedupeRawKey(date, account, amount, where);
 
   // In Google Apps Script, Utilities.computeDigest generates SHA-256 byte array
   const rawHash = Utilities.computeDigest(
@@ -918,7 +1090,7 @@ function applyTelegramCorrectionRule(row) {
   if (row.telegram_rule_baseline || row.manual_merchant_category) return row;
   const source = row.raw_where || row.where || '';
   if (!source) return row;
-  const stored = PropertiesService.getScriptProperties().getProperty(
+  const stored = _enricherReadScriptProp(
     telegramCorrectionRuleKey(source, row.account, row.currency));
   if (!stored) return row;
   const rule = JSON.parse(stored);

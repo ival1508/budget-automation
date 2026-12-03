@@ -714,7 +714,7 @@ test('upload progress bar tracks completed, active, upcoming, and failed steps a
   c.sendConfirmationMessage = () => ({ ok: true });
 
   let nextMsgId = 800, allowDelete = true, mockPendingUpdates = null;
-  const sent = [], edits = [], deletes = [], botErrors = [], proposals = [];
+  const sent = [], edits = [], deletes = [], botErrors = [], proposals = [], chatActions = [];
   const pendingStore = new Map();
   c.savePendingTransactions = (rows, token) => {
     const t = token || ('tok-' + (++nextMsgId));
@@ -741,6 +741,10 @@ test('upload progress bar tracks completed, active, upcoming, and failed steps a
       };
     }
     const body = opts && opts.payload ? JSON.parse(opts.payload) : {};
+    if (url.endsWith('/sendChatAction')) {
+      chatActions.push({ chat_id: body.chat_id, action: body.action });
+      return { getResponseCode: () => 200, getContentText: () => '{"ok":true}' };
+    }
     if (url.endsWith('/editMessageText')) {
       edits.push({ id: body.message_id, text: body.text });
       return { getResponseCode: () => 200, getContentText: () => '{"ok":true}' };
@@ -760,7 +764,7 @@ test('upload progress bar tracks completed, active, upcoming, and failed steps a
   });
   const sampleRow = { date: '22.11.2026', account: 'DBS CC SGD', amount: 12.5, currency: 'SGD', where: 'Cafe', type: 'Расходы' };
 
-  // 1. Receipt PDF: 5-step progress bar (15% -> 35% -> 60% -> 80% -> 95% -> delete cleanup)
+  // 1. Receipt PDF: 5-step progress bar (15% -> 35% -> 60% -> 80% -> delete cleanup, skipping redundant 95% pre-delete edit)
   c.classifyPdfDocument = () => 'receipt';
   c.extractTransactions = (_, ctx) => {
     ctx.onProgress('extract_transactions_start');
@@ -774,11 +778,10 @@ test('upload progress bar tracks completed, active, upcoming, and failed steps a
   const pdfProgressId = sent[0].id;
   assert.match(sent[0].text, /PDF received — processing[\s\S]*Step 1 of 5[\s\S]*15%[\s\S]*🔄 <b>1\. Downloading PDF[\s\S]*⬜ 2\. Classify PDF[\s\S]*⬜ 5\. Check duplicates/);
   const pdfEdits = edits.filter(e => e.id === pdfProgressId).map(e => e.text);
-  assert.equal(pdfEdits.length, 4);
+  assert.equal(pdfEdits.length, 3);
   assert.match(pdfEdits[0], /Step 2 of 5[\s\S]*35%[\s\S]*✅ 1\. Downloaded PDF[\s\S]*🔄 <b>2\. Classifying PDF/);
   assert.match(pdfEdits[1], /Step 3 of 5[\s\S]*60%[\s\S]*✅ 2\. Classified as merchant receipt[\s\S]*🔄 <b>3\. Extracting transactions/);
   assert.match(pdfEdits[2], /Step 4 of 5[\s\S]*80%[\s\S]*✅ 3\. Extracted 1 transaction[\s\S]*🔄 <b>4\. Extracting receipt line items/);
-  assert.match(pdfEdits[3], /Step 5 of 5[\s\S]*95%[\s\S]*✅ 4\. Captured 4 receipt items[\s\S]*🔄 <b>5\. Checking duplicates/);
   assert.ok(deletes.includes(pdfProgressId));
 
   // 2. Bank statement PDF: notifies that inbox reconciliation is retired + 100% fallback when deleteMessage returns ok:false
@@ -792,23 +795,28 @@ test('upload progress bar tracks completed, active, upcoming, and failed steps a
   assert.match(stmtEdits.at(-1), /✅ <b>PDF received — processing<\/b> · Complete[\s\S]*\[██████████\] 100%/);
   allowDelete = true;
 
-  // 3. Voice & Text uploads track their dedicated pipelines
-  sent.length = 0; edits.length = 0; deletes.length = 0;
+  // 3. Voice uses progress card (skipping redundant 90% pre-delete edit); plain text uses lightweight typing indicator (0 progress card RPCs)
+  sent.length = 0; edits.length = 0; deletes.length = 0; chatActions.length = 0;
   c.extractTransactions = (_, ctx) => {
-    ctx.onProgress('extract_transactions_start');
-    ctx.onProgress('extract_transactions_done', { count: 2 });
-    ctx.onProgress('duplicates_start');
+    if (ctx.onProgress) {
+      ctx.onProgress('extract_transactions_start');
+      ctx.onProgress('extract_transactions_done', { count: 2 });
+      ctx.onProgress('duplicates_start');
+    }
     return [sampleRow];
   };
   post({ voice: { file_id: 'v1' } });
   assert.match(sent[0].text, /🎙️ <b>Processing voice note<\/b> · Step 1 of 3[\s\S]*20%/);
   assert.ok(edits.some(e => /60%[\s\S]*Transcribing &amp; extracting/.test(e.text)));
-  assert.ok(edits.some(e => /90%[\s\S]*✅ 2\. Extracted 2 transactions/.test(e.text)));
+  assert.ok(deletes.includes(sent[0].id));
 
-  sent.length = 0; edits.length = 0;
+  sent.length = 0; edits.length = 0; deletes.length = 0; chatActions.length = 0;
   post({ text: 'lunch 12.50' });
-  assert.match(sent[0].text, /✍️ <b>Processing transaction text<\/b> · Step 1 of 2[\s\S]*50%/);
-  assert.ok(edits.some(e => /90%[\s\S]*✅ 1\. Extracted 2 transactions/.test(e.text)));
+  assert.equal(sent.length, 0, 'Plain text spend skips creating a progress card');
+  assert.equal(edits.length, 0, 'Plain text spend skips editing a progress card');
+  assert.equal(deletes.length, 0, 'Plain text spend skips deleting a progress card');
+  assert.equal(chatActions.length, 1);
+  assert.equal(chatActions[0].action, 'typing');
 
   // 4. Multi-photo upload (3 photos delivered sequentially by Telegram webhook: pending_update_count 3 -> 2 -> 1)
   // Clearly tracks Image 1/3 -> Image 2/3 -> Image 3/3, re-anchors below a newly posted Proposal Card once, and deletes only after 3/3 finishes!
@@ -1088,4 +1096,5 @@ require('./step3-loans-checkin-regressions.cjs')(test);
 require('./step4-subscriptions-regressions.cjs')(test);
 require('./step5-kids-regressions.cjs')(test);
 require('./cross-border-dedupe-regressions.cjs')(test);
+require('./speed-optimizations-regressions.cjs')(test, storage);
 console.log(`${passed} tests passed; ${assertions} existing assertions checked; all .gs files parsed.`);

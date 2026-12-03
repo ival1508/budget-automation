@@ -275,7 +275,7 @@ function getLoggedMandatoryThisMonth(ss, optDate, optStrict) {
 
     const numCols = sheet.getLastColumn();
     const rawData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getValues();
-    const dispData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues();
+    const dispData = optStrict ? sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues() : null;
 
     const targetType = (typeof TRANSACTION_TYPES !== 'undefined' && TRANSACTION_TYPES.FIXED_EXPENSE)
       ? TRANSACTION_TYPES.FIXED_EXPENSE
@@ -285,7 +285,7 @@ function getLoggedMandatoryThisMonth(ss, optDate, optStrict) {
 
     for (let r = 0; r < rawData.length; r++) {
       const row = rawData[r];
-      const disp = dispData[r];
+      const disp = dispData ? dispData[r] : [];
       const cellDate = row[0];
       const typeColC = String(row[2] || '').trim().replace(/\t/g, '');
 
@@ -449,25 +449,33 @@ function getDailyPacing(optDate, ss) {
     }
     const sheet = activeInfo.sheet;
 
-    // 1. Read Cell D17 (Flat Daily Pacing)
+    // 1-3. Read D17 (Flat Daily), D19 (Realistic Daily), and H2:L tracker in one D2:L block when standard refs apply
     const d17CellRef = (typeof SHEET_FACTS !== 'undefined' && SHEET_FACTS.MONTHLY_TAB_STRUCTURE && SHEET_FACTS.MONTHLY_TAB_STRUCTURE.FLAT_DAILY_PACING_CELL) || 'D17';
-    const d17Range = sheet.getRange(d17CellRef);
-    const d17FlatDaily = parseAmountNumber(d17Range.getValue(), d17Range.getDisplayValue());
-
-    // 2. Read Cell D19 (Realistic Daily Budget = budget left ÷ days left)
     const d19CellRef = (typeof SHEET_FACTS !== 'undefined' && SHEET_FACTS.MONTHLY_TAB_STRUCTURE && (SHEET_FACTS.MONTHLY_TAB_STRUCTURE.CURRENT_DAILY_BUDGET_CELL || SHEET_FACTS.MONTHLY_TAB_STRUCTURE.saldoCell)) || 'D19';
-    const d19Range = sheet.getRange(d19CellRef);
-    const d19RealisticDaily = parseAmountNumber(d19Range.getValue(), d19Range.getDisplayValue());
-
-    // 3. Read Daily Tracker Range (Cols H to L starting from Row 2)
-    // Col H (index 0): Date
-    // Col J (index 2): Spend
-    // Col K (index 3): Budget Cumulative Beginning of Day
-    // Col L (index 4): Saldo End of Day
     const lastRow = Math.max(sheet.getLastRow(), 32);
-    const trackerRange = sheet.getRange(2, 8, lastRow - 1, 5);
-    const rawValues = trackerRange.getValues();
-    const displayValues = trackerRange.getDisplayValues();
+
+    let d17FlatDaily = 0;
+    let d19RealisticDaily = 0;
+    let rawValues = null;
+    let displayValues = null;
+
+    if (d17CellRef === 'D17' && d19CellRef === 'D19') {
+      const blockRange = sheet.getRange(2, 4, lastRow - 1, 9); // D2:L<lastRow>
+      const blockRaw = blockRange.getValues();
+      const blockDisp = blockRange.getDisplayValues();
+      d17FlatDaily = parseAmountNumber(blockRaw[15] && blockRaw[15][0], blockDisp[15] && blockDisp[15][0]);
+      d19RealisticDaily = parseAmountNumber(blockRaw[17] && blockRaw[17][0], blockDisp[17] && blockDisp[17][0]);
+      rawValues = blockRaw.map(r => r.slice(4, 9));
+      displayValues = blockDisp.map(r => r.slice(4, 9));
+    } else {
+      const d17Range = sheet.getRange(d17CellRef);
+      d17FlatDaily = parseAmountNumber(d17Range.getValue(), d17Range.getDisplayValue());
+      const d19Range = sheet.getRange(d19CellRef);
+      d19RealisticDaily = parseAmountNumber(d19Range.getValue(), d19Range.getDisplayValue());
+      const trackerRange = sheet.getRange(2, 8, lastRow - 1, 5);
+      rawValues = trackerRange.getValues();
+      displayValues = trackerRange.getDisplayValues();
+    }
 
     let kCumulativeToday = 0;
     let lSaldoToday = null;
@@ -901,39 +909,32 @@ function getTodaysTransactions(ss, optTargetDate) {
 
     // Read range A2:J (Col A: Date, Col B: Account, Col C: Type, Col E: Amount, Col H: Category, Col I: Description/Where, Col J: Notes)
     const rawValues = sheet.getRange(2, 1, lastRow - 1, 10).getValues();
-    const displayValues = sheet.getRange(2, 1, lastRow - 1, 10).getDisplayValues();
 
     const todaysTxns = [];
 
     for (let r = 0; r < rawValues.length; r++) {
       // 1. Strict Type Filter: Column C (index 2) MUST equal "Расходы"
-      const rawType = String(rawValues[r][2] || displayValues[r][2] || '').trim();
+      const rawType = String(rawValues[r][2] || '').trim();
       if (rawType !== 'Расходы') {
         continue;
       }
 
       // 2. Strict Exact Date Match against targetDateStr (DD.MM.YYYY)
       const rawDateCell = rawValues[r][0]; // Col A (index 0)
-      const displayDateStr = String(displayValues[r][0] || '').trim();
       let rowDateStr = '';
-
-      if (rawDateCell instanceof Date) {
-        try {
-          rowDateStr = Utilities.formatDate(rawDateCell, tz, 'dd.MM.yyyy');
-        } catch (e) {
-          rowDateStr = typeof normalizeDateString === 'function' ? normalizeDateString(rawDateCell) : '';
-        }
-      } else if (displayDateStr || rawDateCell) {
-        rowDateStr = typeof normalizeDateString === 'function' ? normalizeDateString(displayDateStr || rawDateCell) : String(displayDateStr || rawDateCell).trim();
+      if (rawDateCell !== '' && rawDateCell !== null && rawDateCell !== undefined) {
+        rowDateStr = typeof normalizeDateString === 'function'
+          ? normalizeDateString(rawDateCell)
+          : (rawDateCell instanceof Date ? Utilities.formatDate(rawDateCell, tz, 'dd.MM.yyyy') : String(rawDateCell).trim());
       }
 
       if (rowDateStr === targetDateStr) {
-        const account = String(displayValues[r][1] || '').trim(); // Col B (index 1)
-        const type = String(displayValues[r][2] || '').trim(); // Col C (index 2)
-        const amount = parseAmountNumber(rawValues[r][4], displayValues[r][4]); // Col E (index 4)
-        const category = String(displayValues[r][7] || '').trim(); // Col H (index 7)
-        const description = String(displayValues[r][8] || '').trim() || String(displayValues[r][7] || '').trim(); // Col I (index 8)
-        const notes = displayValues[r].length > 9 ? String(displayValues[r][9] || '').trim() : ''; // Col J (index 9)
+        const account = String(rawValues[r][1] || '').trim(); // Col B (index 1)
+        const type = rawType; // Col C (index 2)
+        const amount = parseAmountNumber(rawValues[r][4], rawValues[r][4]); // Col E (index 4)
+        const category = String(rawValues[r][7] || '').trim(); // Col H (index 7)
+        const description = String(rawValues[r][8] || '').trim() || category; // Col I (index 8)
+        const notes = rawValues[r].length > 9 ? String(rawValues[r][9] || '').trim() : ''; // Col J (index 9)
 
         todaysTxns.push({
           date: rowDateStr,
@@ -997,44 +998,37 @@ function getTodaySpend(optDate, optSs) {
 
     // Read range A2:E (Col A: Date, Col B: Account, Col C: Type, Col D: Amount, Col E: Amount in SGD)
     const rawValues = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
-    const displayValues = sheet.getRange(2, 1, lastRow - 1, 5).getDisplayValues();
 
     let totalSpend = 0;
 
     for (let r = 0; r < rawValues.length; r++) {
       // 1. Strict Type Filter: Column C (index 2) MUST equal "Расходы"
-      const rawType = String(rawValues[r][2] || displayValues[r][2] || '').trim();
+      const rawType = String(rawValues[r][2] || '').trim();
       if (rawType !== 'Расходы') {
         continue;
       }
 
       // 2. Strict Exact Date Match against targetDateStr (DD.MM.YYYY)
       const rawDateCell = rawValues[r][0]; // Col A (index 0)
-      const displayDateStr = String(displayValues[r][0] || '').trim();
       let rowDateStr = '';
-
-      if (rawDateCell instanceof Date) {
-        try {
-          rowDateStr = Utilities.formatDate(rawDateCell, tz, 'dd.MM.yyyy');
-        } catch (e) {
-          rowDateStr = typeof normalizeDateString === 'function' ? normalizeDateString(rawDateCell) : '';
-        }
-      } else if (displayDateStr || rawDateCell) {
-        rowDateStr = typeof normalizeDateString === 'function' ? normalizeDateString(displayDateStr || rawDateCell) : String(displayDateStr || rawDateCell).trim();
+      if (rawDateCell !== '' && rawDateCell !== null && rawDateCell !== undefined) {
+        rowDateStr = typeof normalizeDateString === 'function'
+          ? normalizeDateString(rawDateCell)
+          : (rawDateCell instanceof Date ? Utilities.formatDate(rawDateCell, tz, 'dd.MM.yyyy') : String(rawDateCell).trim());
       }
 
       if (rowDateStr === targetDateStr) {
-        const amountSgd = parseAmountNumber(rawValues[r][4], displayValues[r][4]); // Col E (index 4)
+        const amountSgd = parseAmountNumber(rawValues[r][4], rawValues[r][4]); // Col E (index 4)
         totalSpend += amountSgd;
       }
     }
-
     return Number(totalSpend.toFixed(2));
   } catch (e) {
     Logger.log(`Error in getTodaySpend: ${e.message}`);
     return 0;
   }
 }
+getTodaySpend._isBuiltIn = true;
 
 /**
  * Scans Column H (Dates) in the active month's tab up to today's date to extract recent daily budget trends.
@@ -1248,11 +1242,11 @@ function getCategoryVelocity(ss, optDate, optStrict) {
 
     const numCols = sheet.getLastColumn();
     const rawData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getValues();
-    const dispData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues();
+    const dispData = optStrict ? sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues() : null;
 
     for (let r = 0; r < rawData.length; r++) {
       const row = rawData[r];
-      const disp = dispData[r];
+      const disp = dispData ? dispData[r] : [];
       const cellDate = row[0];
       const category = String(row[7] || '').trim(); // Col H
 
@@ -1306,8 +1300,24 @@ function showVelocity() {
     Logger.log(c + ': S$' + (v[c] ? v[c].total : 'MISSING')));
 }
 
+const REF_CAT_BUCKET_CACHE_PREFIX = 'ref_cat_bucket_v1_';
+const REF_CAT_BUCKET_CACHE_TTL_SECONDS = 600;
+
+function invalidateCategoryBucketCache(optSs) {
+  try {
+    const ss = getActiveBudgetSpreadsheet(optSs);
+    const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+    if (memo && memo.refCache) delete memo.refCache.catBucket;
+    const ssId = typeof resolveCacheSpreadsheetId === 'function' ? resolveCacheSpreadsheetId(ss)
+      : (ss && typeof ss.getId === 'function' ? String(ss.getId() || '').trim() : '');
+    if (!ssId || typeof CacheService === 'undefined' || !CacheService || typeof CacheService.getScriptCache !== 'function') return;
+    CacheService.getScriptCache().remove(REF_CAT_BUCKET_CACHE_PREFIX + ssId);
+  } catch (_) {}
+}
+
 /**
- * Reads the runtime Category-to-50/30/20 Bucket taxonomy from the reference tab ("-").
+ * Reads the runtime Category-to-50/30/20 Bucket taxonomy from the reference tab ("-")
+ * with 10-minute CacheService caching keyed by spreadsheet ID.
  * Column B holds the Category name, and its paired adjacent column holds the Bucket.
  * 
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} [ss] - Optional Spreadsheet instance.
@@ -1319,6 +1329,29 @@ function getCategoryBucketMap(ss) {
     if (!spreadsheet) {
       Logger.log('⚠️ [WARNING] No spreadsheet found. Falling back to static CATEGORY_TO_BUCKET from constants.gs.');
       return Object.assign({}, typeof CATEGORY_TO_BUCKET !== 'undefined' ? CATEGORY_TO_BUCKET : {});
+    }
+
+    const ssId = typeof resolveCacheSpreadsheetId === 'function' ? resolveCacheSpreadsheetId(spreadsheet)
+      : (spreadsheet && typeof spreadsheet.getId === 'function' ? String(spreadsheet.getId() || '').trim() : '');
+    const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+    if (memo && ssId && memo.refCache && memo.refCache.catBucket && memo.refCache.catBucket.ssId === ssId) {
+      return Object.assign({}, memo.refCache.catBucket.data);
+    }
+    const canUseCache = Boolean(
+      ssId && typeof CacheService !== 'undefined' && CacheService && typeof CacheService.getScriptCache === 'function'
+    );
+    const cacheKey = ssId ? (REF_CAT_BUCKET_CACHE_PREFIX + ssId) : '';
+    if (canUseCache) {
+      try {
+        const raw = CacheService.getScriptCache().get(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            if (memo && memo.refCache) memo.refCache.catBucket = { ssId: ssId, data: parsed };
+            return Object.assign({}, parsed);
+          }
+        }
+      } catch (_) {}
     }
 
     const tabName = (typeof SHEET_FACTS !== 'undefined' && SHEET_FACTS.CORE_TABS && SHEET_FACTS.CORE_TABS.REFERENCE)
@@ -1383,6 +1416,13 @@ function getCategoryBucketMap(ss) {
     if (Object.keys(map).length === 0) {
       Logger.log('⚠️ [WARNING] Extracted 0 categories from tab "-". Falling back to static CATEGORY_TO_BUCKET from constants.gs.');
       return Object.assign({}, typeof CATEGORY_TO_BUCKET !== 'undefined' ? CATEGORY_TO_BUCKET : {});
+    }
+
+    if (memo && ssId && memo.refCache) {
+      memo.refCache.catBucket = { ssId: ssId, data: map };
+    }
+    if (canUseCache) {
+      try { CacheService.getScriptCache().put(cacheKey, JSON.stringify(map), REF_CAT_BUCKET_CACHE_TTL_SECONDS); } catch (_) {}
     }
 
     return map;

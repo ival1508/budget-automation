@@ -59,10 +59,15 @@ function startTelegramProposalComment(chatId, messageId, token, transactions) {
     'You can use merchant names or item numbers, then follow up with “make it back” or another correction. If several purchases match, specify an amount or date. I’ll show the revised proposal for approval. Send /cancel to stop editing. This request expires after 5 minutes of inactivity.', chatId);
 }
 
+function _peReadUserProp(key) {
+  if (typeof getMemoizedUserProperty === 'function') return getMemoizedUserProperty(key);
+  return PropertiesService.getUserProperties().getProperty(key);
+}
+
 /** A Telegram reply to the latest proposal card explicitly targets that proposal. */
 function isTelegramProposalReply(message) {
   if (!message || !message.reply_to_message || !message.chat) return false;
-  const latestMessageId = PropertiesService.getUserProperties().getProperty('latest_message_id_' + message.chat.id);
+  const latestMessageId = _peReadUserProp('latest_message_id_' + message.chat.id);
   return Boolean(latestMessageId) && String(message.reply_to_message.message_id) === String(latestMessageId);
 }
 
@@ -75,17 +80,16 @@ function handleTelegramProposalComment(message) {
   const editCommand = text.match(/^\/edit(?:@\w+)?(?:\s+([\s\S]*))?$/i);
   if (/^\/cancel(?:@\w+)?$/i.test(text)) {
     const pending = cache.get(stateKey);
-    const token = pending ? JSON.parse(pending).token :
-      PropertiesService.getUserProperties().getProperty('latest_token_' + chatId);
+    const token = pending ? JSON.parse(pending).token : _peReadUserProp('latest_token_' + chatId);
     if (token) finishTelegramProposalComment(chatId, token);
     cache.remove(stateKey);
     cache.remove('awaiting_merchant:' + chatId);
     sendTelegramMessage('Comment editing cancelled. Your proposal is unchanged.', chatId);
     return true;
   }
-  const userProps = PropertiesService.getUserProperties();
-  const latestMessageId = userProps.getProperty('latest_message_id_' + chatId);
-  const isProposalReply = isTelegramProposalReply(message);
+  const latestMessageId = _peReadUserProp('latest_message_id_' + chatId);
+  const isProposalReply = Boolean(message && message.reply_to_message && latestMessageId) &&
+    String(message.reply_to_message.message_id) === String(latestMessageId);
   const saved = cache.get(stateKey);
   if (!editCommand && !saved && !isProposalReply) return false;
   // An explicit edit supersedes a pending Rename Merchant prompt, so the whole comment
@@ -99,7 +103,7 @@ function handleTelegramProposalComment(message) {
     // Replying to the proposal or /edit explicitly chooses the current revision.
     state = saved && !editCommand && !isProposalReply ? JSON.parse(saved) : null;
     withTelegramProposalLock(() => {
-      const token = state ? state.token : userProps.getProperty('latest_token_' + chatId);
+      const token = state ? state.token : _peReadUserProp('latest_token_' + chatId);
       const rows = getPendingTransactions(token);
       if (!Array.isArray(rows) || !rows.length || (state &&
           (state.expiresAt < Date.now() || state.revision !== telegramProposalRevision(rows)))) {
@@ -113,6 +117,9 @@ function handleTelegramProposalComment(message) {
     if (!comment) {
       sendTelegramMessage('💬 Type your changes using merchant names or item numbers, or send /cancel. Example: “Change Cold Storage to Дом.”', chatId);
       return true;
+    }
+    if (typeof sendTelegramChatAction === 'function') {
+      sendTelegramChatAction(chatId, 'typing');
     }
     // Model latency holds no proposal lock. A second snapshot check prevents stale overwrites.
     const plan = generateProposalEditPlan(comment, snapshot, context);
@@ -137,16 +144,20 @@ function handleTelegramProposalComment(message) {
         return;
       }
       if (result.transactions.length) {
-        const checked = flagExistingDuplicates(result.transactions);
+        const checked = result.needsDedupeCheck !== false && typeof flagExistingDuplicates === 'function'
+          ? flagExistingDuplicates(result.transactions)
+          : result.transactions;
         savePendingTransactions(checked, state.token);
         // Keep the request until both the revised card and its recap have been delivered.
         rememberTelegramProposalComment(chatId, state.messageId, state.token, checked);
-        if (state.messageId) refreshProposalCard(chatId, state.messageId, state.token, checked);
-        else sendConfirmationMessage(chatId, state.token, checked, true);
-        const revised = getPendingTransactions(state.token);
-        saveTelegramProposalCommentContext(chatId, state.token, revised, context, comment,
+        if (state.messageId) {
+          refreshProposalCard(chatId, state.messageId, state.token, checked, { skipDedupeCheck: true, skipSave: true });
+        } else {
+          sendConfirmationMessage(chatId, state.token, checked, true);
+        }
+        saveTelegramProposalCommentContext(chatId, state.token, checked, context, comment,
           result.summary.join('\n'), result.editedItems);
-        rememberTelegramProposalComment(chatId, state.messageId, state.token, revised);
+        rememberTelegramProposalComment(chatId, state.messageId, state.token, checked);
       } else {
         clearPendingTransactions(state.token);
         finishTelegramProposalComment(chatId, state.token);
@@ -170,11 +181,14 @@ function applyProposalEditPlan(transactions, plan) {
       typeof plan.clarification !== 'string') throw new Error('Invalid edit response. Please try again.');
   if (plan.clarification.trim()) {
     if (plan.operations.length) throw new Error('The edit response mixed a question with changes. Please clarify your request.');
-    return { clarification: plan.clarification, transactions: transactions, summary: [] };
+    return { clarification: plan.clarification, transactions: transactions, summary: [], needsDedupeCheck: false };
   }
   const allowed = ['where', 'category', 'account', 'type', 'amount', 'currency', 'date', 'amount_sgd', 'notes'];
+  const dedupeFields = ['where', 'amount', 'amount_sgd', 'currency', 'date', 'account', 'type', 'notes'];
   const edits = new Map();
   const summary = [];
+  let needsDedupeCheck = false;
+  const categoryBucketMap = typeof getCategoryBucketMap === 'function' ? getCategoryBucketMap() : null;
   for (const op of plan.operations) {
     if (!op || !Number.isInteger(op.item) || op.item < 1 || op.item > transactions.length ||
         !['update', 'remove'].includes(op.action) || edits.has(op.item)) {
@@ -184,6 +198,7 @@ function applyProposalEditPlan(transactions, plan) {
     if (op.action === 'remove') {
       if (op.changes && Object.keys(op.changes).length) throw new Error('A removed item cannot also be updated.');
       edits.set(op.item, null);
+      needsDedupeCheck = true;
       summary.push(original.where + ' (item ' + op.item + '): removed.');
       continue;
     }
@@ -225,19 +240,29 @@ function applyProposalEditPlan(transactions, plan) {
     }
     Object.assign(candidate, changes);
     candidate.manual_merchant_category = true;
+    if (fields.includes('category')) {
+      candidate.flags = (candidate.flags || []).filter(f => f !== 'unknown_category');
+    }
     const identityChanged = fields.some(field => ['where', 'amount', 'currency', 'date', 'account'].includes(field));
     if (identityChanged) {
       candidate.flags = (candidate.flags || []).filter(flag =>
         !['possible_duplicate', 'force_add', 'skipped'].includes(flag));
       delete candidate.duplicate_match;
     }
+    if (fields.some(field => dedupeFields.includes(field)) ||
+        original.category === 'Кредитка' || candidate.category === 'Кредитка') {
+      needsDedupeCheck = true;
+    }
     if (candidate.currency !== 'SGD' && (fields.includes('currency') || fields.includes('amount')) &&
         !Object.prototype.hasOwnProperty.call(changes, 'amount_sgd')) candidate.amount_sgd = null;
     if (candidate.currency === 'SGD' && Object.prototype.hasOwnProperty.call(changes, 'amount_sgd') &&
         changes.amount_sgd !== candidate.amount) throw new Error('For SGD, the SGD amount must equal the transaction amount.');
-    const enriched = enrichTransaction(candidate);
+    const enriched = enrichTransaction(candidate, categoryBucketMap);
     if (changes.type && enriched.type !== changes.type) {
       throw new Error('Item ' + op.item + ': that type conflicts with its category or reimbursement flags. Please clarify both.');
+    }
+    if (!needsDedupeCheck && typeof _cbRecomputeNeedsReview === 'function') {
+      _cbRecomputeNeedsReview(enriched);
     }
     edits.set(op.item, enriched);
     const actualFields = allowed.filter(field => enriched[field] !== original[field]);
@@ -250,6 +275,6 @@ function applyProposalEditPlan(transactions, plan) {
   // Record current positions after removals, so "it" cannot target an item that shifted into its place.
   const changed = new Set(Array.from(edits.entries()).filter(([item, txn]) => txn && txn !== transactions[item - 1])
     .map(([, txn]) => txn));
-  return { transactions: remaining, summary: summary,
+  return { transactions: remaining, summary: summary, needsDedupeCheck: needsDedupeCheck,
     editedItems: remaining.map((txn, index) => changed.has(txn) ? index + 1 : null).filter(item => item !== null) };
 }

@@ -154,11 +154,11 @@ function getCurrentMonthCategorySplits(ss, optDate, optStrict) {
       : 2;
 
     const rawData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getValues();
-    const dispData = sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues();
+    const dispData = optStrict ? sheet.getRange(startRow, 1, lastRow - startRow + 1, numCols).getDisplayValues() : null;
 
     for (let r = 0; r < rawData.length; r++) {
       const row = rawData[r];
-      const disp = dispData[r];
+      const disp = dispData ? dispData[r] : [];
       const cellDate = row[0];
       const category = String(row[7] || '').trim(); // Col H
 

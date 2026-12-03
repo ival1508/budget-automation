@@ -1,6 +1,7 @@
 // Offline regression tests for Step 3: Promoted Summary + CashCoverage v3 on 2026, CapitalPlan 2026,
 // ETF - STI check-in wiring, Loans tracker (/loans), Multimodal /checkin flow, and Coach Portfolio Health Watch.
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 
 function parseA1(a1) {
   const match = String(a1).match(/^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/);
@@ -703,6 +704,21 @@ module.exports = test => {
   });
 
   test('Step 3: Multi-screenshot /check-in Telegram album captures negative withdrawals, orders flows ascending, merges EOM balance card in-place, and commits atomically', c => {
+    vm.runInContext(`
+      (function() {
+        const RealDate = Date;
+        const FIXED_MS = RealDate.parse('2026-11-28T10:00:00Z');
+        function FixedDate(...args) {
+          if (!(this instanceof FixedDate)) return new RealDate(FIXED_MS).toString();
+          return args.length === 0 ? new RealDate(FIXED_MS) : new RealDate(...args);
+        }
+        FixedDate.now = () => FIXED_MS;
+        FixedDate.parse = RealDate.parse.bind(RealDate);
+        FixedDate.UTC = RealDate.UTC.bind(RealDate);
+        FixedDate.prototype = RealDate.prototype;
+        Date = FixedDate;
+      })();
+    `, c);
     const cacheMap = new Map();
     c.CacheService = {
       getScriptCache: () => ({

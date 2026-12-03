@@ -35,6 +35,21 @@ const TRIP_SHORTHAND_PATTERNS = Object.freeze([
   { pattern: tripWordRegex_('tatiana|татьян[а-яё]*'), match: /tatiana/i }
 ]);
 
+const REF_TRIP_NAMES_CACHE_PREFIX = 'ref_trip_names_v1_';
+const REF_TRIP_NAMES_CACHE_TTL_SECONDS = 600;
+
+function invalidateTripNamesCache(optSs) {
+  try {
+    const ss = optSs || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
+    const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+    if (memo && memo.refCache) delete memo.refCache.tripNames;
+    const ssId = typeof resolveCacheSpreadsheetId === 'function' ? resolveCacheSpreadsheetId(ss)
+      : (ss && typeof ss.getId === 'function' ? String(ss.getId() || '').trim() : '');
+    if (!ssId || typeof CacheService === 'undefined' || !CacheService || typeof CacheService.getScriptCache !== 'function') return;
+    CacheService.getScriptCache().remove(REF_TRIP_NAMES_CACHE_PREFIX + ssId);
+  } catch (_) {}
+}
+
 /**
  * Reads canonical trip names from 'Отдых 2027 Plan'!A3:A10 when available,
  * falling back to DEFAULT_2027_TRIPS.
@@ -42,13 +57,41 @@ const TRIP_SHORTHAND_PATTERNS = Object.freeze([
 function getConfiguredTripNames(optSs) {
   try {
     const ss = optSs || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
+    const ssId = typeof resolveCacheSpreadsheetId === 'function' ? resolveCacheSpreadsheetId(ss)
+      : (ss && typeof ss.getId === 'function' ? String(ss.getId() || '').trim() : '');
+    const memo = typeof getRequestMemo === 'function' ? getRequestMemo() : null;
+    if (memo && ssId && memo.refCache && memo.refCache.tripNames && memo.refCache.tripNames.ssId === ssId) {
+      return memo.refCache.tripNames.data.slice();
+    }
+    const canUseCache = Boolean(
+      ssId && typeof CacheService !== 'undefined' && CacheService && typeof CacheService.getScriptCache === 'function'
+    );
+    const cacheKey = ssId ? (REF_TRIP_NAMES_CACHE_PREFIX + ssId) : '';
+    if (canUseCache) {
+      try {
+        const raw = CacheService.getScriptCache().get(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length) {
+            if (memo && memo.refCache) memo.refCache.tripNames = { ssId: ssId, data: parsed };
+            return parsed.slice();
+          }
+        }
+      } catch (_) {}
+    }
     if (ss && typeof ss.getSheetByName === 'function') {
       const sheet = ss.getSheetByName(TRAVEL_PLAN_SHEET);
       if (sheet && sheet.getLastRow() >= 10) {
         const names = sheet.getRange(3, 1, 8, 1).getValues()
           .map(r => String(r[0] || '').trim())
           .filter(name => name && !/^subtotal|^total/i.test(name));
-        if (names.length) return names;
+        if (names.length) {
+          if (memo && ssId && memo.refCache) memo.refCache.tripNames = { ssId: ssId, data: names };
+          if (canUseCache) {
+            try { CacheService.getScriptCache().put(cacheKey, JSON.stringify(names), REF_TRIP_NAMES_CACHE_TTL_SECONDS); } catch (_) {}
+          }
+          return names;
+        }
       }
     }
   } catch (_) {}
@@ -232,6 +275,30 @@ function syncTripLedgerAfterWrite(transactionsArray, writeResult, optSs) {
   if (!writeResult || writeResult.dryRun || !Array.isArray(writeResult.writtenRows) || !writeResult.writtenRows.length) {
     return writeResult;
   }
+  // Fast in-memory pre-check: avoid opening 'Отдых 2027 Plan' (which triggers an implicit synchronous
+  // SpreadsheetApp.flush() across O(N^2) Transactions running-balance formulas) when no written row
+  // can possibly match a Wise->DBS sweep or a [Trip]/Отдых booking.
+  const mayTouchTripLedger = writeResult.writtenRows.some(rawTxn => {
+    if (!rawTxn) return false;
+    if (rawTxn.type === TRANSACTION_TYPES.RECEIVED &&
+        String(rawTxn.account || '') === 'DBS SGD' &&
+        /\bwise\b/i.test([rawTxn.where, rawTxn.notes, rawTxn.raw_snippet].filter(Boolean).join(' '))) {
+      return true;
+    }
+    if (rawTxn.type === TRANSACTION_TYPES.RECEIVED ||
+        rawTxn.type === TRANSACTION_TYPES.INCOME ||
+        rawTxn.type === TRANSACTION_TYPES.INCOME_BONUS ||
+        rawTxn.type === TRANSACTION_TYPES.INCOME_EASY) {
+      return false;
+    }
+    if (String(rawTxn.category || '').trim() === 'Отдых') return true;
+    const textBlob = [rawTxn.notes, rawTxn.where, rawTxn.raw_where, rawTxn.description].filter(Boolean).join(' ');
+    if (/\[\s*trip\s*:\s*[^\]]+?\s*\]/i.test(textBlob)) return true;
+    return Boolean(extractTripTag(rawTxn, DEFAULT_2027_TRIPS));
+  });
+  if (!mayTouchTripLedger) {
+    return writeResult;
+  }
   try {
     const ss = optSs || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
     if (!ss || typeof ss.getSheetByName !== 'function') return writeResult;
@@ -365,10 +432,12 @@ function readTravelPlanStatus(optSs, optAsOf) {
     const asOf = optAsOf instanceof Date ? optAsOf : new Date();
     const parts = calendarDateParts(asOf);
 
-    const view0 = sheet.getRange(3, 1, 8, 12).getValues();
-    const totalRow = sheet.getRange(15, 1, 1, 12).getValues()[0] || [];
-    const wiseRows = sheet.getRange(20, 1, 13, 7).getValues();
-    const view2 = sheet.getRange(64, 1, 1, 6).getValues()[0] || [];
+    // Single range read (rows 3..64, cols 1..12) replaces 4 sequential RPCs
+    const block = sheet.getRange(3, 1, 62, 12).getValues();
+    const view0 = block.slice(0, 8);
+    const totalRow = block[12] || [];
+    const wiseRows = block.slice(17, 30);
+    const view2 = block[61] || [];
 
     const trips = view0
       .filter(r => String(r[0] || '').trim())

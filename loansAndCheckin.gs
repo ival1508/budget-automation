@@ -411,37 +411,49 @@ function renderCheckinStatusTelegram(status, optHealth) {
 /**
  * Reads Summary health & concentration indicators + Asset_checkins freshness for Monthly Coach.
  */
-function readPortfolioHealthStatus(optSs, optAsOf) {
+function readPortfolioHealthStatus(optSs, optAsOf, optCheckinStatus) {
   try {
     const ss = optSs || (typeof getActiveBudgetSpreadsheet === 'function' ? getActiveBudgetSpreadsheet() : null);
     if (!ss || typeof ss.getSheetByName !== 'function') return null;
     const summary = ss.getSheetByName('Summary');
     if (!summary || summary.getLastRow() < 36) return null;
 
+    let grid = null;
+    try {
+      grid = summary.getRange(1, 1, 36, 9).getValues();
+    } catch (_) {
+      grid = null;
+    }
+    const cellVal = (r1, c1, a1) => (grid && grid[r1 - 1] && grid[r1 - 1].length >= c1)
+      ? grid[r1 - 1][c1 - 1]
+      : summary.getRange(a1).getValue();
+
     // Verify promoted Summary layout (Summary!A11 = 'DBS SGD', Summary!B21 starts with 'SAYE')
-    const a11 = String(summary.getRange('A11').getValue() || '').trim();
+    const a11 = String(cellVal(11, 1, 'A11') || '').trim();
     if (a11 !== 'DBS SGD') return null;
 
-    const parentsLiquid = parseNumericCell_(summary.getRange('E5').getValue());
-    const bsRows = summary.getRange('B20:C29').getValues();
+    const parentsLiquid = parseNumericCell_(cellVal(5, 5, 'E5'));
+    const bsRows = grid
+      ? grid.slice(19, 29).map(row => [row[1], row[2]])
+      : summary.getRange('B20:C29').getValues();
     const findBsVal = pattern => {
       const hit = bsRows.find(r => pattern.test(String(r[0] || '').trim()));
       return hit ? parseNumericCell_(hit[1]) : null;
     };
-    const sayeSgd = findBsVal(/^SAYE\b/i) ?? parseNumericCell_(summary.getRange('C21').getValue());
-    const gsuVestedSgd = findBsVal(/GSU|GOOG/i) ?? parseNumericCell_(summary.getRange('C23').getValue());
-    const kidsEarmarkedSgd = findBsVal(/^Kids Funds/i) ?? parseNumericCell_(summary.getRange('C24').getValue());
-    const netWorthSgd = parseNumericCell_(summary.getRange('C36').getValue());
-    const gsuNwPct = parseNumericCell_(summary.getRange('I11').getValue());
-    const gsuLiquidPct = parseNumericCell_(summary.getRange('I12').getValue());
-    const runwayLabel = String(summary.getRange('G13').getValue() || '').trim();
+    const sayeSgd = findBsVal(/^SAYE\b/i) ?? parseNumericCell_(cellVal(21, 3, 'C21'));
+    const gsuVestedSgd = findBsVal(/GSU|GOOG/i) ?? parseNumericCell_(cellVal(23, 3, 'C23'));
+    const kidsEarmarkedSgd = findBsVal(/^Kids Funds/i) ?? parseNumericCell_(cellVal(24, 3, 'C24'));
+    const netWorthSgd = parseNumericCell_(cellVal(36, 3, 'C36'));
+    const gsuNwPct = parseNumericCell_(cellVal(11, 9, 'I11'));
+    const gsuLiquidPct = parseNumericCell_(cellVal(12, 9, 'I12'));
+    const runwayLabel = String(cellVal(13, 7, 'G13') || '').trim();
     const isSayeRunway = /SAYE|Rainy-Day/i.test(runwayLabel);
-    const runwayMonths = parseNumericCell_(summary.getRange('I13').getValue());
+    const runwayMonths = parseNumericCell_(cellVal(13, 9, 'I13'));
     const runwayTargetMonths = isSayeRunway ? 4 : 12;
 
     if (parentsLiquid === null || netWorthSgd === null) return null;
 
-    const checkinStatus = readAssetCheckinStatus(ss, optAsOf);
+    const checkinStatus = optCheckinStatus !== undefined ? optCheckinStatus : readAssetCheckinStatus(ss, optAsOf);
     const effectiveGsuLiquidPct = gsuLiquidPct !== null
       ? gsuLiquidPct
       : (parentsLiquid > 0 && gsuVestedSgd !== null ? gsuVestedSgd / parentsLiquid : 0);
@@ -1672,7 +1684,7 @@ function handleTelegramCheckinInput(options) {
 
   if (!mediaInputs.length && (!textArgs || /^status$/i.test(textArgs))) {
     const status = readAssetCheckinStatus(opts.ss, opts.asOf);
-    const health = readPortfolioHealthStatus(opts.ss, opts.asOf);
+    const health = readPortfolioHealthStatus(opts.ss, opts.asOf, status);
     const html = renderCheckinStatusTelegram(status, health);
     if (chatId && typeof sendTelegramMessage === 'function') {
       sendTelegramMessage(html, chatId);
@@ -2236,14 +2248,15 @@ function commitPendingCheckin(token, optSs, optNow) {
 
     markPendingCheckinProcessed_(token);
     const updatedStatus = readAssetCheckinStatus(ss, now);
-    const updatedHealth = readPortfolioHealthStatus(ss, now);
+    const updatedHealth = readPortfolioHealthStatus(ss, now, updatedStatus);
 
     return {
       status: 'committed',
       month: targetYm,
       committed: committed,
       checkin_status: updatedStatus,
-      health: updatedHealth
+      health: updatedHealth,
+      _ss: ss
     };
   });
 }
@@ -2255,9 +2268,13 @@ function handleCheckinCallbackQuery(action, token, queryId, chatId, messageId) {
   if (action === 'checkin_cancel') {
     clearPendingCheckinProposal_(token);
     clearActiveCheckinSession_(chatId, token);
-    if (typeof answerCallbackQuery === 'function') answerCallbackQuery(queryId, 'Check-in cancelled');
-    if (typeof editTelegramMessage === 'function') {
-      editTelegramMessage(chatId, messageId, '🗑️ <i>Check-in cancelled. No sheet values were changed.</i>', null);
+    if (typeof _cbEditAndAck === 'function') {
+      _cbEditAndAck(chatId, messageId, '🗑️ <i>Check-in cancelled. No sheet values were changed.</i>', null, queryId, 'Check-in cancelled', false, false);
+    } else {
+      if (typeof answerCallbackQuery === 'function') answerCallbackQuery(queryId, 'Check-in cancelled');
+      if (typeof editTelegramMessage === 'function') {
+        editTelegramMessage(chatId, messageId, '🗑️ <i>Check-in cancelled. No sheet values were changed.</i>', null);
+      }
     }
     return true;
   }
@@ -2314,7 +2331,7 @@ function handleCheckinCallbackQuery(action, token, queryId, chatId, messageId) {
       lines.push('💎 <b>Live Net Worth:</b> <b>' + m0(result.health.net_worth_sgd) + '</b>');
     }
     if (typeof readKidsStatus === 'function') {
-      const kidsSt = readKidsStatus();
+      const kidsSt = readKidsStatus(result._ss);
       if (kidsSt && kidsSt.custody && (kidsSt.custody.vt_deficit || kidsSt.custody.vt_low_buffer)) {
         lines.push(kidsSt.custody.vt_deficit
           ? ('🚨 <b>Kids VT Custody Alert:</b> Buy <b>' + kidsSt.custody.vt_buy_needed_shares.toFixed(1) + ' VT</b> (~' + m0(kidsSt.custody.vt_buy_needed_sgd) + ') in IBKR (run <code>/kids</code>).')
@@ -2322,9 +2339,14 @@ function handleCheckinCallbackQuery(action, token, queryId, chatId, messageId) {
       }
     }
 
-    if (typeof answerCallbackQuery === 'function') answerCallbackQuery(queryId, onlyFlows ? 'Flow recorded! ✅' : 'Check-in locked! ✅');
-    if (typeof editTelegramMessage === 'function') {
-      editTelegramMessage(chatId, messageId, lines.join('\n'), null);
+    const ackMsg = onlyFlows ? 'Flow recorded! ✅' : 'Check-in locked! ✅';
+    if (typeof _cbEditAndAck === 'function') {
+      _cbEditAndAck(chatId, messageId, lines.join('\n'), null, queryId, ackMsg, false, false);
+    } else {
+      if (typeof answerCallbackQuery === 'function') answerCallbackQuery(queryId, ackMsg);
+      if (typeof editTelegramMessage === 'function') {
+        editTelegramMessage(chatId, messageId, lines.join('\n'), null);
+      }
     }
     return true;
   }

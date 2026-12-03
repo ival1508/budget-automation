@@ -190,8 +190,26 @@ function proposalApprovalLabel(transactions) {
  * @param {Array<Object>} transactions - Array of enriched proposed transactions.
  * @return {Object} Telegram API response object.
  */
+function _uiReadScriptProp(key) {
+  if (typeof getMemoizedScriptProperty === 'function') return getMemoizedScriptProperty(key);
+  return PropertiesService.getScriptProperties().getProperty(key);
+}
+
+function _uiReadUserProp(key) {
+  if (typeof getMemoizedUserProperty === 'function') return getMemoizedUserProperty(key);
+  return PropertiesService.getUserProperties().getProperty(key);
+}
+
+function _uiSetUserProp(key, value) {
+  if (typeof setMemoizedUserProperty === 'function') {
+    setMemoizedUserProperty(key, value);
+    return;
+  }
+  PropertiesService.getUserProperties().setProperty(key, String(value));
+}
+
 function sendConfirmationMessage(chatId, token, transactions, isUpdate = false) {
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _uiReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN missing in Script Properties.');
   }
@@ -199,9 +217,8 @@ function sendConfirmationMessage(chatId, token, transactions, isUpdate = false) 
   const messageText = formatTransactionConfirmationHtml(transactions);
   const inlineKeyboard = getMainProposalKeyboard(token, transactions);
   
-  const userProps = PropertiesService.getUserProperties();
   const msgIdKey = `latest_message_id_${chatId}`;
-  const existingMsgId = userProps.getProperty(msgIdKey);
+  const existingMsgId = _uiReadUserProp(msgIdKey);
 
   let url;
   const payload = {
@@ -240,11 +257,12 @@ function sendConfirmationMessage(chatId, token, transactions, isUpdate = false) 
 
   // Store the message ID for future rolling context updates
   if (respJson.ok && respJson.result && respJson.result.message_id) {
-    userProps.setProperty(msgIdKey, String(respJson.result.message_id));
+    _uiSetUserProp(msgIdKey, String(respJson.result.message_id));
   }
 
   return respJson;
 }
+sendConfirmationMessage._isBuiltIn = true;
 
 /**
  * Displays the Edit Menu keyboard listing a button for each transaction item in proposal (§6.4).
@@ -435,16 +453,68 @@ function sendAccountPickerKeyboard(chatId, messageId, token, index) {
  * @param {string} token - Session token.
  * @param {Array<Object>} transactions - Updated transactions array.
  */
-function refreshProposalCard(chatId, messageId, token, transactions) {
-  if (typeof flagExistingDuplicates === 'function') {
+function refreshProposalCard(chatId, messageId, token, transactions, optOptions) {
+  const skipDedupe = Boolean(optOptions && optOptions.skipDedupeCheck);
+  const skipSave = Boolean(optOptions && optOptions.skipSave);
+  if (!skipDedupe && typeof flagExistingDuplicates === 'function') {
     transactions = flagExistingDuplicates(transactions);
-    if (typeof savePendingTransactions === 'function') {
+    if (!skipSave && typeof savePendingTransactions === 'function') {
       savePendingTransactions(transactions, token);
     }
   }
   const newText = formatTransactionConfirmationHtml(transactions);
   const mainKeyboard = getMainProposalKeyboard(token, transactions);
   return editTelegramMessage(chatId, messageId, newText, mainKeyboard);
+}
+refreshProposalCard._isBuiltIn = true;
+
+function _buildEditTelegramMessageRequest(botToken, chatId, messageId, text, replyMarkup) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text: text,
+    parse_mode: 'HTML'
+  };
+  if (replyMarkup === null) {
+    payload.reply_markup = JSON.stringify({ inline_keyboard: [] });
+  } else if (replyMarkup !== undefined) {
+    payload.reply_markup = replyMarkup;
+  }
+  return {
+    url: `https://api.telegram.org/bot${botToken}/editMessageText`,
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+}
+
+function _buildEditTelegramMarkupRequest(botToken, chatId, messageId, replyMarkup) {
+  return {
+    url: `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`,
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup
+    }),
+    muteHttpExceptions: true
+  };
+}
+
+function _buildAnswerCallbackRequest(botToken, callbackQueryId, text, showAlert) {
+  return {
+    url: `https://api.telegram.org/bot${botToken}/answerCallbackQuery`,
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      callback_query_id: callbackQueryId,
+      text: text || '',
+      show_alert: Boolean(showAlert)
+    }),
+    muteHttpExceptions: true
+  };
 }
 
 /**
@@ -457,31 +527,16 @@ function refreshProposalCard(chatId, messageId, token, transactions) {
  * @return {Object} Telegram API response.
  */
 function editTelegramMessage(chatId, messageId, text, replyMarkup) {
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _uiReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) return null;
 
-  const payload = {
-    chat_id: chatId,
-    message_id: messageId,
-    text: text,
-    parse_mode: 'HTML'
-  };
-
-  if (replyMarkup === null) {
-    payload.reply_markup = JSON.stringify({ inline_keyboard: [] });
-  } else if (replyMarkup !== undefined) {
-    payload.reply_markup = replyMarkup;
-  }
-
-  const url = `https://api.telegram.org/bot${botToken}/editMessageText`;
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
+  const req = _buildEditTelegramMessageRequest(botToken, chatId, messageId, text, replyMarkup);
+  const response = fetchTelegramUiApi(req.url, {
+    method: req.method,
+    contentType: req.contentType,
+    payload: req.payload,
     muteHttpExceptions: true
-  };
-
-  const response = fetchTelegramUiApi(url, options, 3);
+  }, 3);
   const result = JSON.parse(response.getContentText());
   const unchanged = result.error_code === 400 && /message is not modified/i.test(String(result.description || ''));
   if (!result.ok && !unchanged) {
@@ -489,6 +544,7 @@ function editTelegramMessage(chatId, messageId, text, replyMarkup) {
   }
   return result;
 }
+editTelegramMessage._isBuiltIn = true;
 
 /**
  * Safely updates a Telegram message to discarded status and explicitly wipes its inline keyboard.
@@ -500,6 +556,7 @@ function editTelegramMessage(chatId, messageId, text, replyMarkup) {
 function sendDiscardedMessage(chatId, messageId, textMessage) {
   return editTelegramMessage(chatId, messageId, textMessage || '🗑️ Discarded by user.', null);
 }
+sendDiscardedMessage._isBuiltIn = true;
 
 /**
  * Edits only the reply_markup (inline keyboard) of a Telegram message.
@@ -510,26 +567,19 @@ function sendDiscardedMessage(chatId, messageId, textMessage) {
  * @return {Object} Telegram API response.
  */
 function editTelegramMessageReplyMarkup(chatId, messageId, replyMarkup) {
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _uiReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken) return null;
 
-  const payload = {
-    chat_id: chatId,
-    message_id: messageId,
-    reply_markup: replyMarkup
-  };
-
-  const url = `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`;
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
+  const req = _buildEditTelegramMarkupRequest(botToken, chatId, messageId, replyMarkup);
+  const response = fetchTelegramUiApi(req.url, {
+    method: req.method,
+    contentType: req.contentType,
+    payload: req.payload,
     muteHttpExceptions: true
-  };
-
-  const response = fetchTelegramUiApi(url, options, 3);
+  }, 3);
   return JSON.parse(response.getContentText());
 }
+editTelegramMessageReplyMarkup._isBuiltIn = true;
 
 function redactTelegramUiSecrets(value) {
   return String(value || '')
@@ -566,28 +616,91 @@ function fetchTelegramUiApi(url, options, maxRetries = 3) {
  * @param {boolean} [showAlert] - If true, presents an alert popup instead of a toast.
  */
 function answerCallbackQuery(callbackQueryId, text, showAlert) {
-  const botToken = PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN');
+  const botToken = _uiReadScriptProp('TELEGRAM_BOT_TOKEN');
   if (!botToken || !callbackQueryId) return;
 
-  const payload = {
-    callback_query_id: callbackQueryId,
-    text: text || '',
-    show_alert: Boolean(showAlert)
-  };
-
-  const url = `https://api.telegram.org/bot${botToken}/answerCallbackQuery`;
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  };
-
+  const req = _buildAnswerCallbackRequest(botToken, callbackQueryId, text, showAlert);
   try {
-    fetchTelegramUiApi(url, options, 2);
+    fetchTelegramUiApi(req.url, {
+      method: req.method,
+      contentType: req.contentType,
+      payload: req.payload,
+      muteHttpExceptions: true
+    }, 2);
   } catch (err) {
     Logger.log('Non-fatal answerCallbackQuery error: ' + redactTelegramUiSecrets(err && err.message));
   }
+}
+answerCallbackQuery._isBuiltIn = true;
+
+/**
+ * Dispatches an editMessageText + answerCallbackQuery pair concurrently via UrlFetchApp.fetchAll
+ * when available and neither UI helper is overridden by a test spy.
+ * Falls back cleanly to sequential retries on transport exceptions (fail-open on ACK).
+ */
+function dispatchTelegramEditAndAck(chatId, messageId, text, replyMarkup, queryId, ackText, showAlert, optIsDiscard) {
+  const canParallel = Boolean(
+    queryId &&
+    typeof UrlFetchApp !== 'undefined' && UrlFetchApp && typeof UrlFetchApp.fetchAll === 'function' &&
+    editTelegramMessage._isBuiltIn === true &&
+    answerCallbackQuery._isBuiltIn === true &&
+    (!optIsDiscard || sendDiscardedMessage._isBuiltIn === true)
+  );
+  if (canParallel) {
+    const botToken = _uiReadScriptProp('TELEGRAM_BOT_TOKEN');
+    if (botToken) {
+      const editReq = _buildEditTelegramMessageRequest(botToken, chatId, messageId, text, optIsDiscard ? null : replyMarkup);
+      const ackReq = _buildAnswerCallbackRequest(botToken, queryId, ackText, showAlert);
+      try {
+        const responses = UrlFetchApp.fetchAll([editReq, ackReq]);
+        const editResp = responses && responses[0];
+        if (editResp && typeof editResp.getContentText === 'function') {
+          const parsed = JSON.parse(editResp.getContentText());
+          const unchanged = parsed.error_code === 400 && /message is not modified/i.test(String(parsed.description || ''));
+          if (!parsed.ok && !unchanged) {
+            throw new Error('Telegram proposal update failed: ' + (parsed.description || editResp.getResponseCode()));
+          }
+          return parsed;
+        }
+      } catch (err) {
+        if (/Telegram proposal update failed/i.test(String(err && err.message || ''))) throw err;
+        Logger.log('Parallel Telegram edit+ack transport fallback: ' + redactTelegramUiSecrets(err && err.message));
+      }
+    }
+  }
+  const result = optIsDiscard
+    ? sendDiscardedMessage(chatId, messageId, text)
+    : editTelegramMessage(chatId, messageId, text, replyMarkup);
+  if (queryId) answerCallbackQuery(queryId, ackText, showAlert);
+  return result;
+}
+
+/**
+ * Dispatches refreshProposalCard + answerCallbackQuery concurrently when built-in helpers and fetchAll are available.
+ */
+function dispatchTelegramRefreshAndAck(chatId, messageId, token, transactions, queryId, ackText, showAlert, optOptions) {
+  const canParallel = Boolean(
+    queryId &&
+    typeof UrlFetchApp !== 'undefined' && UrlFetchApp && typeof UrlFetchApp.fetchAll === 'function' &&
+    refreshProposalCard._isBuiltIn === true &&
+    editTelegramMessage._isBuiltIn === true &&
+    answerCallbackQuery._isBuiltIn === true
+  );
+  if (canParallel) {
+    const skipDedupe = Boolean(optOptions && optOptions.skipDedupeCheck);
+    const skipSave = Boolean(optOptions && optOptions.skipSave);
+    if (!skipDedupe && typeof flagExistingDuplicates === 'function') {
+      transactions = flagExistingDuplicates(transactions);
+      if (!skipSave && typeof savePendingTransactions === 'function') {
+        savePendingTransactions(transactions, token);
+      }
+    }
+    const newText = formatTransactionConfirmationHtml(transactions);
+    const mainKeyboard = getMainProposalKeyboard(token, transactions);
+    return dispatchTelegramEditAndAck(chatId, messageId, newText, mainKeyboard, queryId, ackText, showAlert, false);
+  }
+  if (queryId) answerCallbackQuery(queryId, ackText, showAlert);
+  return refreshProposalCard(chatId, messageId, token, transactions, optOptions);
 }
 
 /**
