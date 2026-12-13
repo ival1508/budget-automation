@@ -7,9 +7,9 @@
 const KIDS_SHEET = 'Kids';
 const KIDS_LOW_VT_BUFFER_THRESHOLD = 30; // ~1 month of combined Glasha + Tema Model 2A VT accrual
 
-const KIDS_HOBBY_REGEX = /bilingvi|climb|ground\s*up|rugby|tennis|alok|theater|daria|darya|club\s*zoom|swim|ballet|chess|piano|music|karate|gymnast|soccer|football|\[hobby\]|\[kid:\s*hobby\]/i;
-const KIDS_GLASHA_CORE_REGEX = /brps|agora|\bmoe\b|goe(?:\.sg)?|mr\.?\s*tan|student\s*card|grandparents\s*day|glasha|глаш|science\s*centre|\[kid:\s*glasha\]|\[core:\s*glasha\]/i;
-const KIDS_TEMA_CORE_REGEX = /maple\s*bear|maplebear|экскурси|tema|tyoma|teoma|т[её]м[аыуе]|\[kid:\s*(?:tema|tyoma|teoma|т[её]ма)\]|\[core:\s*(?:tema|tyoma|teoma|т[её]ма)\]/i;
+const KIDS_HOBBY_REGEX = /bilingvi|climb|ground\s*up|rugby|tennis|alok|theater|daria|darya|club\s*zoom|swim|ballet|chess|piano|music|karate|gymnast|soccer|football|экскурси|excursion|field\s*trip|photo|фото|учител|teacher|celebration|mother'?s\s*day|father'?s\s*day|grandparents?\s*day|family\s*day|student\s*card|agora\s*card|\[hobby\]|\[non-?core\]|\[kid:\s*(?:hobby|non-?core)\]/i;
+const KIDS_GLASHA_CORE_REGEX = /brps|agora|\bmoe\b|goe(?:\.sg)?|mr\.?\s*tan|glasha|глаш|\[kid:\s*glasha\]|\[core:\s*glasha\]/i;
+const KIDS_TEMA_CORE_REGEX = /maple\s*bear|maplebear|tema|tyoma|teoma|т[её]м[аыуе]|\[kid:\s*(?:tema|tyoma|teoma|т[её]ма)\]|\[core:\s*(?:tema|tyoma|teoma|т[её]ма)\]/i;
 
 function parseKidsNum_(val) {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;

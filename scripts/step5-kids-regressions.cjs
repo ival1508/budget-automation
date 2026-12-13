@@ -79,9 +79,16 @@ module.exports = test => {
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Agora за май' }), 'glasha_core');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'MOE за ноябрь' }), 'glasha_core');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Mr Tan Tiam Teng' }), 'glasha_core');
-    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Экскурсия в Science centre' }), 'glasha_core');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'GOE.sg' }), 'glasha_core');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'MapleBear за ноябрь' }), 'tema_core');
-    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Экскурсия Темы' }), 'tema_core');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Экскурсия в Science centre' }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Экскурсия Темы' }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'MOE на день учителя' }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: "Glasha's photos" }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: "Agora mother's day celebration" }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Grandparents day' }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Student Card' }), 'excluded_hobby');
+    assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Agora card' }), 'excluded_hobby');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Bilingvi for Glasha' }), 'excluded_hobby');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Ground Up Climbing' }), 'excluded_hobby');
     assert.equal(c.classifyKidsSchoolTransaction({ category: 'Школа & Детский сад', where: 'Singapore-Irish Rugby Club' }), 'excluded_hobby');

@@ -126,7 +126,7 @@ Your task is to parse bank screenshots, receipt images, plain text, or voice tra
    - If the user previously categorized a merchant into a specific category, always prefer that learned category unless the input explicitly overrides it.
 
 5. CATEGORY DISAMBIGUATION HINTS:
-   - Grab / Gojek / TADA / Comfort Rides -> "Транспорт"
+   - Grab / Gojek / TADA / Comfort Rides / SimplyGo / EZ-Link / Student Card top-ups -> "Транспорт"
    - Grab Food / Food Delivery -> "Рестораны"
    - Fair Price / Cold Storage / Don Don Donki / RedMart / M&S -> "Продукты"
    - SP Group / MyRepublic / Circles.Life / Singtel -> "Счётчики"
@@ -134,6 +134,9 @@ Your task is to parse bank screenshots, receipt images, plain text, or voice tra
    - Guardian / Watsons / Raffles Medical / Clinics -> "Медицина"
    - Golden Village / Popular Book -> "Развлечения" (or "Продукты"/"Дом" for stationery/snacks)
    - Anytime Fitness / Climb Up / Sistic / Theatre -> "Развлечения"
+   - Kids school excursions ("экскурсия"), school photos, Mother's/Father's/Grandparents'/Family Day school celebrations -> "Развлечения" (NOT "Школа & Детский сад")
+   - Teacher's Day / school staff gifts (e.g. "MOE на день учителя") -> "Подарки" (NOT "Школа & Детский сад")
+   - Core school fees, student care, school meals, and MOE tutoring (MOE/BRPS, Agora tuition, Mr Tan, GOE.sg, MapleBear tuition) -> "Школа & Детский сад"
 
 6. SPECIAL PATTERNS & RECONCILIATION FLAGS:
    - Mention of reimbursement ("вернуть с Wise", "вернуть с Revolut", "R from Wise") -> Add "reimbursable" to "flags" and set "type" to "Снятие денег".
