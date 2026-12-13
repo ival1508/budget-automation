@@ -258,16 +258,20 @@ ordinary month creation; an existing month remains a no-op.
 
 ### I2:I32 — descriptions generated from each day's spending
 
-- Use native formulas for a concise daily summary, without an LLM. Show the
-  largest individual transaction as `Merchant (S$308.29).`, followed, when other
-  transactions exist, by `The rest was mainly groceries, restaurants, and shopping.`
+- Use native formulas for a concise daily summary of up to 140 characters,
+  without an LLM. Show the largest individual transaction as
+  `Merchant (S$308.29).`, followed, when other transactions exist, by
+  `The rest was mainly groceries, restaurants, and shopping.` If the assembled
+  summary exceeds 140 characters, truncate to `TRIM(LEFT(summary; 139)) & "…"`
+  so the output never exceeds 140 characters.
 - Rank up to three distinct remaining categories by their net SGD amounts,
   descending, with category name as the tie-breaker. Use actual ledger category
   labels, with `Uncategorized` for blanks. Join two labels with “and” and three
   with commas and “and”. Do not infer categories from merchant names.
 - Select the largest signed SGD transaction; ties use the first ledger occurrence.
-  Exclude only that occurrence from category totals, preserving duplicates and
-  signed refunds in the remaining totals. Refund-only days retain signed amounts.
+  Exclude only that occurrence from category totals (using `ARRAYFORMULA(SEQUENCE(count)<>largest)`),
+  preserving duplicates and signed refunds in the remaining totals. Refund-only
+  days retain signed amounts.
 - Match the adjacent J formula's date/type/category filters exactly, including
   exclusions. Merchant falls back to category, then `Без описания`. No matching
   transactions on a reached day: `Нет расходов`. Invalid amounts surface an error.
@@ -276,8 +280,8 @@ ordinary month creation; an existing month remains a no-op.
   that an empty future date is a verified zero-spend day.
 - Use bounded, adequately sized ledger ranges or a shared helper to avoid 31
   expensive repeated whole-column text scans; verify practical recalculation
-  with the actual ledger. Surface oversized/error results rather than truncating
-  silently or claiming no spending.
+  with the actual ledger. Surface formula/invalid-amount errors cleanly rather
+  than claiming no spending.
 - Wrap descriptions and verify row heights/layout in the sandbox. The formulas
   replace description inputs only in newly generated tabs.
 
