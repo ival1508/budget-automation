@@ -326,14 +326,14 @@ function monthCreationDescriptionFormula(row) {
     'IF(bad>0;"Данные недоступны";IF(count=0;"Нет расходов";LET(' +
     'charges;FILTER(amounts;selected);labels;FILTER(ARRAYFORMULA(IF(merchants<>"";merchants;IF(cats<>"";cats;"Без описания")));selected);' +
     'categories;FILTER(ARRAYFORMULA(IF(cats="";"без категории";IF((cats="НКО")+(cats="Лин")+(cats="CPF")+(cats="Extra fund");cats;LOWER(cats))));selected);' +
-    'largest;MATCH(MAX(charges);charges;0);headline;INDEX(labels;largest)&" (S$"&TEXT(INDEX(charges;largest);"0.00")&")";' +
+    'largest;MATCH(MAX(charges);charges;0);headline;INDEX(labels;largest)&" (S$"&TEXT(INDEX(charges;largest);"0")&")";' +
     'summary;IF(count=1;headline;LET(remaining;ARRAYFORMULA(SEQUENCE(count)<>largest);' +
     'restcats;FILTER(categories;remaining);restamounts;FILTER(charges;remaining);distinctcats;UNIQUE(restcats);' +
     'totals;MAP(distinctcats;LAMBDA(category;SUM(ARRAYFORMULA(IF(restcats=category;restamounts;0)))));' +
     'ranked;SORT(HSTACK(distinctcats;totals);2;FALSE;1;TRUE);' +
     'categorycount;MIN(3;ROWS(distinctcats));' +
-    'catone;INDEX(ranked;1;1)&" (S$"&TEXT(INDEX(ranked;1;2);"0.00")&")";' +
-    'categorytext;IF(categorycount=1;catone;LET(cattwo;INDEX(ranked;2;1)&" (S$"&TEXT(INDEX(ranked;2;2);"0.00")&")";' +
+    'catone;INDEX(ranked;1;1)&" (S$"&TEXT(INDEX(ranked;1;2);"0")&")";' +
+    'categorytext;IF(categorycount=1;catone;LET(cattwo;INDEX(ranked;2;1)&" (S$"&TEXT(INDEX(ranked;2;2);"0")&")";' +
     'IF(categorycount=2;catone&" и "&cattwo;catone&", "&cattwo&" и "&INDEX(ranked;3;1))));' +
     'headline&" + "&categorytext));' +
     'IF(LEN(summary)<=140;summary;TRIM(LEFT(summary;139))&"…"))))));"Данные недоступны")';

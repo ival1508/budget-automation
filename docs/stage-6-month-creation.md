@@ -260,10 +260,10 @@ ordinary month creation; an existing month remains a no-op.
 
 - Use native formulas for a concise Russian daily summary of up to 140 characters,
   without an LLM. Show the largest individual transaction as
-  `Merchant (S$308,29)`, followed, when other transactions exist, by
-  `+ <кат1> (S$X,XX), <кат2> (S$Y,YY) и <кат3>` (with amounts in brackets for
-  the top 2 remaining categories, and `и` without a comma for 2 categories). If
-  the assembled summary exceeds 140 characters, truncate to
+  `Merchant (S$308)`, followed, when other transactions exist, by
+  `+ <кат1> (S$X), <кат2> (S$Y) и <кат3>` (with rounded whole-dollar amounts in
+  brackets for the top 2 remaining categories, and `и` without a comma for 2
+  categories). If the assembled summary exceeds 140 characters, truncate to
   `TRIM(LEFT(summary; 139)) & "…"` so the output never exceeds 140 characters.
 - Rank up to three distinct remaining categories by their net SGD amounts,
   descending, with category name as the tie-breaker. Lowercase Russian category

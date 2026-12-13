@@ -273,8 +273,9 @@ module.exports = test => {
     assert.match(f,/SUM\(ARRAYFORMULA\(IF\(restcats=category;restamounts;0\)\)\)/);
     assert.match(f,/SORT\(HSTACK\(distinctcats;totals\);2;FALSE;1;TRUE\)/);
     assert.match(f,/categorycount;MIN\(3;ROWS\(distinctcats\)\)/);
-    assert.match(f,/catone;INDEX\(ranked;1;1\)&" \(S\$"&TEXT\(INDEX\(ranked;1;2\);"0\.00"\)&"\)"/);
-    assert.match(f,/cattwo;INDEX\(ranked;2;1\)&" \(S\$"&TEXT\(INDEX\(ranked;2;2\);"0\.00"\)&"\)"/);
+    assert.match(f,/headline;INDEX\(labels;largest\)&" \(S\$"&TEXT\(INDEX\(charges;largest\);"0"\)&"\)"/);
+    assert.match(f,/catone;INDEX\(ranked;1;1\)&" \(S\$"&TEXT\(INDEX\(ranked;1;2\);"0"\)&"\)"/);
+    assert.match(f,/cattwo;INDEX\(ranked;2;1\)&" \(S\$"&TEXT\(INDEX\(ranked;2;2\);"0"\)&"\)"/);
     assert.match(f,/headline&" \+ "&categorytext/);
     assert.match(f,/catone&" и "&cattwo/);
     assert.match(f,/IF\(LEN\(summary\)<=140;summary;TRIM\(LEFT\(summary;139\)\)&"…"\)/);
