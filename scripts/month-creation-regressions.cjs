@@ -264,19 +264,21 @@ module.exports = test => {
     assert.match(f,/Частично/);assert.match(f,/Данные недоступны/);assert.match(f,/ISNUMBER\(amounts\)/);
     assert.match(f,/ROWS\(Transactions!\$A:\$A\)/);assert.match(f,/LOWER\(TRIM\(cats\)\)/);
   });
-  test('Stage 6B: description formulas summarize the largest occurrence, rank remaining categories, and cap at 140 chars', c => {
+  test('Stage 6B: description formulas summarize the largest occurrence, rank remaining categories in Russian with top-2 amounts, and cap at 140 chars', c => {
     const f=c.monthCreationDescriptionFormula(32);
     assert.match(f,/dates=H32/);assert.match(f,/types="Расходы"/);assert.match(f,/cats<>"Отложения"/);assert.match(f,/cats<>"Аренда"/);
-    assert.match(f,/H32>TODAY/);assert.match(f,/Нет расходов/);assert.match(f,/TEXTJOIN/);assert.match(f,/FILTER/);
+    assert.match(f,/H32>TODAY/);assert.match(f,/Нет расходов/);assert.match(f,/без категории/);assert.match(f,/FILTER/);
     assert.match(f,/largest;MATCH\(MAX\(charges\);charges;0\)/);
     assert.match(f,/remaining;ARRAYFORMULA\(SEQUENCE\(count\)<>largest\)/);
     assert.match(f,/SUM\(ARRAYFORMULA\(IF\(restcats=category;restamounts;0\)\)\)/);
     assert.match(f,/SORT\(HSTACK\(distinctcats;totals\);2;FALSE;1;TRUE\)/);
-    assert.match(f,/MIN\(3;ROWS\(distinctcats\)\)/);
-    assert.match(f,/summary;IF\(count=1;headline/);
-    assert.match(f,/The rest was mainly/);
+    assert.match(f,/categorycount;MIN\(3;ROWS\(distinctcats\)\)/);
+    assert.match(f,/catone;INDEX\(ranked;1;1\)&" \(S\$"&TEXT\(INDEX\(ranked;1;2\);"0\.00"\)&"\)"/);
+    assert.match(f,/cattwo;INDEX\(ranked;2;1\)&" \(S\$"&TEXT\(INDEX\(ranked;2;2\);"0\.00"\)&"\)"/);
+    assert.match(f,/headline&" \+ "&categorytext/);
+    assert.match(f,/catone&" и "&cattwo/);
     assert.match(f,/IF\(LEN\(summary\)<=140;summary;TRIM\(LEFT\(summary;139\)\)&"…"\)/);
-    assert.doesNotMatch(f,/amounts>0/);
+    assert.doesNotMatch(f,/The rest was mainly|Uncategorized|amounts>0/);
   });
   test('Stage 6B: previous v1 full-list and v2 descriptions remain valid source templates', c => {
     const s = fixture(), source = s.sheets[0];

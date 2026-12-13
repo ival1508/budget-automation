@@ -316,7 +316,7 @@ function monthCreationV2DescriptionFormula(row) {
     'headline&" The rest was mainly "&categorytext&".")))))));"Данные недоступны")';
 }
 
-/** One largest transaction, then up to three categories ranked by remaining net SGD spend, capped at 140 chars. */
+/** One largest transaction + up to 3 remaining categories in Russian (top 2 with SGD amounts), capped at 140 chars. */
 function monthCreationDescriptionFormula(row) {
   const a = monthCreationLedgerColumn('A'), c = monthCreationLedgerColumn('C');
   const e = monthCreationLedgerColumn('E'), h = monthCreationLedgerColumn('H'), i = monthCreationLedgerColumn('I');
@@ -325,16 +325,17 @@ function monthCreationDescriptionFormula(row) {
     'count;SUM(selected);bad;SUM(ARRAYFORMULA(selected*(1-ISNUMBER(amounts))));' +
     'IF(bad>0;"Данные недоступны";IF(count=0;"Нет расходов";LET(' +
     'charges;FILTER(amounts;selected);labels;FILTER(ARRAYFORMULA(IF(merchants<>"";merchants;IF(cats<>"";cats;"Без описания")));selected);' +
-    'categories;FILTER(ARRAYFORMULA(IF(cats<>"";cats;"Uncategorized"));selected);' +
-    'largest;MATCH(MAX(charges);charges;0);headline;INDEX(labels;largest)&" (S$"&TEXT(INDEX(charges;largest);"0.00")&").";' +
+    'categories;FILTER(ARRAYFORMULA(IF(cats="";"без категории";IF((cats="НКО")+(cats="Лин")+(cats="CPF")+(cats="Extra fund");cats;LOWER(cats))));selected);' +
+    'largest;MATCH(MAX(charges);charges;0);headline;INDEX(labels;largest)&" (S$"&TEXT(INDEX(charges;largest);"0.00")&")";' +
     'summary;IF(count=1;headline;LET(remaining;ARRAYFORMULA(SEQUENCE(count)<>largest);' +
     'restcats;FILTER(categories;remaining);restamounts;FILTER(charges;remaining);distinctcats;UNIQUE(restcats);' +
     'totals;MAP(distinctcats;LAMBDA(category;SUM(ARRAYFORMULA(IF(restcats=category;restamounts;0)))));' +
     'ranked;SORT(HSTACK(distinctcats;totals);2;FALSE;1;TRUE);' +
-    'topcats;ARRAY_CONSTRAIN(ranked;MIN(3;ROWS(distinctcats));1);' +
-    'categorycount;ROWS(topcats);categorytext;IF(categorycount=1;INDEX(topcats;1);IF(categorycount=2;TEXTJOIN(" and ";TRUE;topcats);' +
-    'INDEX(topcats;1)&", "&INDEX(topcats;2)&", and "&INDEX(topcats;3)));' +
-    'headline&" The rest was mainly "&categorytext&"."));' +
+    'categorycount;MIN(3;ROWS(distinctcats));' +
+    'catone;INDEX(ranked;1;1)&" (S$"&TEXT(INDEX(ranked;1;2);"0.00")&")";' +
+    'categorytext;IF(categorycount=1;catone;LET(cattwo;INDEX(ranked;2;1)&" (S$"&TEXT(INDEX(ranked;2;2);"0.00")&")";' +
+    'IF(categorycount=2;catone&" и "&cattwo;catone&", "&cattwo&" и "&INDEX(ranked;3;1))));' +
+    'headline&" + "&categorytext));' +
     'IF(LEN(summary)<=140;summary;TRIM(LEFT(summary;139))&"…"))))));"Данные недоступны")';
 }
 
